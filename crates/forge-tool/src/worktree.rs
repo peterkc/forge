@@ -112,10 +112,30 @@ fn same_repository(a: &Path, b: &Path) -> bool {
 fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let here = toplevel(&cwd)?;
+    let source = seed_source(&here, from)?;
+    default_target(&cwd)?;
+    let workspace = workspace_root(&front::proxy("cargo"), &cwd, &here).unwrap_or_else(|| here.clone());
+    seed_target(&here, &workspace, &source, from, force)
+}
+
+pub(super) fn auto_seed(cwd: &Path, cargo: &Path) -> Result<String> {
+    // Avoid running git and cargo again on ordinary warm builds. Only
+    // Cargo's workspace answer below is used to choose where to write.
+    if let Some(root) = front::workspace_root(cwd) {
+        check_destination(&root.join("target"), false)?;
+    }
+    default_target(cwd)?;
+    let here = toplevel(cwd)?;
+    let source = seed_source(&here, None)?;
+    let workspace = workspace_root(cargo, cwd, &here).ok_or("no Cargo workspace found in this worktree")?;
+    seed_target(&here, &workspace, &source, None, false)
+}
+
+fn seed_source(here: &Path, from: Option<&Path>) -> Result<PathBuf> {
     let source = match from {
         Some(dir) => toplevel(dir)?,
         None => {
-            let list = git(&here, &["worktree", "list", "--porcelain"])?;
+            let list = git(here, &["worktree", "list", "--porcelain"])?;
             let main = main_worktree(&list).ok_or("the main worktree is bare: name a checkout to seed from")?;
             toplevel(Path::new(main))?
         }
@@ -126,35 +146,46 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
             None => "this is the main worktree: name the checkout to seed from".into(),
         });
     }
-    if !same_repository(&here, &source) {
+    if !same_repository(here, &source) {
         return Err(format!("{} is not a checkout of this repository", source.display()));
     }
+    Ok(source)
+}
+
+fn default_target(cwd: &Path) -> Result<()> {
     for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
         if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
             return Err(format!("{var} is set: builds here do not use the worktree's own target directory"));
         }
     }
-    if front::cargo_config_mentions(&["target-dir", "build-dir"]) {
+    if front::cargo_config_mentions_from(cwd, &["target-dir", "build-dir"]) {
         return Err("a cargo config sets the target directory: builds here may not use the worktree's own".into());
     }
-    let workspace = workspace_root(&cwd, &here);
-    let relative = workspace.strip_prefix(&here).unwrap_or(Path::new(""));
-    let source_target = source.join(relative).join("target");
-    let dest = workspace.join("target");
+    Ok(())
+}
 
+fn check_destination(dest: &Path, force: bool) -> Result<()> {
     // A linked target directory belongs to others too.
-    match fs::symlink_metadata(&dest) {
+    match fs::symlink_metadata(dest) {
         Ok(md) if md.is_symlink() => {
             return Err(format!("{} is a symbolic link: left as it is (remove the link to seed a target directory of its own)", dest.display()));
         }
         Ok(md) if !md.is_dir() => return Err(format!("{} is not a directory", dest.display())),
-        Ok(_) if !force && fs::read_dir(&dest).map_err(|e| format!("{}: {e}", dest.display()))?.next().is_some() => {
+        Ok(_) if !force && fs::read_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?.next().is_some() => {
             return Err(format!("{} is not empty: pass --force to replace it", dest.display()));
         }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", dest.display())),
     }
+    Ok(())
+}
+
+fn seed_target(here: &Path, workspace: &Path, source: &Path, from: Option<&Path>, force: bool) -> Result<String> {
+    let relative = workspace.strip_prefix(here).unwrap_or(Path::new(""));
+    let source_target = source.join(relative).join("target");
+    let dest = workspace.join("target");
+    check_destination(&dest, force)?;
     let real = source_target.canonicalize().map_err(|_| format!("nothing to seed from: {} does not exist", source_target.display()))?;
     if dest.canonicalize().is_ok_and(|dest| dest == real || dest.starts_with(&real) || real.starts_with(&dest)) {
         return Err(format!("{} is already the target directory of {}", dest.display(), source.display()));
@@ -163,11 +194,11 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     let _source_locks = lock(&real, false)?;
     let _dest_locks = lock(&dest, true)?;
     // The ways the other checkout's paths can be spelled in its outputs.
-    let mut paths = vec![source.clone(), source.join(relative), source_target.clone(), real.clone()];
+    let mut paths = vec![source.to_owned(), source.join(relative), source_target.clone(), real.clone()];
     if let Some(dir) = from {
         paths.extend(std::path::absolute(dir));
     }
-    if let Ok(list) = git(&here, &["worktree", "list", "--porcelain"]) {
+    if let Ok(list) = git(here, &["worktree", "list", "--porcelain"]) {
         // As git, and so a shell, spells it.
         paths.extend(
             list.lines()
@@ -261,9 +292,9 @@ fn publish(staging: &Path, dest: &Path, force: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// The workspace `cwd` is in, or the top of the worktree.
-fn workspace_root(cwd: &Path, top: &Path) -> PathBuf {
-    let out = Command::new(front::proxy("cargo"))
+/// The workspace `cwd` is in, if it belongs to this worktree.
+fn workspace_root(cargo: &Path, cwd: &Path, top: &Path) -> Option<PathBuf> {
+    let out = Command::new(cargo)
         .args(["locate-project", "--workspace", "--message-format", "plain"])
         .current_dir(cwd)
         .stderr(Stdio::null())
@@ -273,7 +304,6 @@ fn workspace_root(cwd: &Path, top: &Path) -> PathBuf {
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .and_then(|manifest| Path::new(manifest.trim_end()).parent()?.canonicalize().ok())
         .filter(|root| root.starts_with(top))
-        .unwrap_or_else(|| top.to_owned())
 }
 
 fn cargo_homes() -> Vec<PathBuf> {
