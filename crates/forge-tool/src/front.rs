@@ -259,7 +259,7 @@ fn invocation_dir(parsed: &CargoArgs) -> PathBuf {
 
 /// Does a cargo configuration file that applies from `cwd` (its `.cargo`
 /// directories and `CARGO_HOME`) contain one of `needles`?
-fn cargo_config_mentions_from(cwd: &Path, needles: &[&str]) -> bool {
+pub(super) fn cargo_config_mentions_from(cwd: &Path, needles: &[&str]) -> bool {
     let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
     let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home));
     for dir in dirs {
@@ -4217,6 +4217,24 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         let status = cargo.child.wait()?;
         read.transpose().map(|_| status)
     };
+    #[cfg(unix)]
+    if matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t" | "bench" | "check" | "c" | "clippy" | "doc" | "d" | "rustc" | "rustdoc"))
+        && !parsed.cargo.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "-h" | "--help" | "--version" | "--unit-graph" | "--build-plan"))
+        && std::env::var_os("FORGE_WORKTREE_SEED").as_deref() != Some(OsStr::new("0"))
+    {
+        let seeded = if parsed.project.is_some() || !parsed.config_args.overrides.is_empty() || target_dir_arg(&parsed.cargo).is_some()
+            || cargo_config_mentions_from(&cwd, &["include"])
+        {
+            Err("Cargo may not use the worktree's default target layout".into())
+        } else {
+            crate::worktree::auto_seed(&cwd, &tc.cargo)
+        };
+        match seeded {
+            Ok(line) => note(&line),
+            Err(e) if std::env::var_os("FORGE_VERBOSE").is_some() => note(&format!("worktree seed skipped: {}", e.lines().next().unwrap_or(&e))),
+            Err(_) => {}
+        }
+    }
     let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
     let mut warned: Vec<String> = Vec::new();

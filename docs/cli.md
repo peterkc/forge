@@ -322,6 +322,8 @@ forge worktree seed               # or: forge worktree seed ../other-checkout
 forge build
 ```
 
+On Unix, Forge build commands automatically try to seed a linked git worktree's empty or absent `target` from its main worktree. This uses the same dependency checks as `forge worktree seed`. Forge skips automatic seeding when the target is not the default, or with explicit `--manifest-path` or `--config` options. Set `FORGE_WORKTREE_SEED=0` to disable it, or `FORGE_VERBOSE=1` to see why it skipped.
+
 Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies are taken. Workspace crates and path dependencies are always rebuilt. `--force` replaces an existing target directory. Unix only.
 
 ## `forge du`
@@ -400,6 +402,7 @@ forge gen     out.fir [NUM_FUNCS] [--big]       # synthetic benchmark module (de
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
+| `FORGE_WORKTREE_SEED=0` | Disable automatic dependency seeding in linked git worktrees |
 | `FORGE_NO_PROBE_CACHE=1` | Send Cargo's `rustc -vV` / `--print=cfg` probes to rustc every time instead of `$FORGE_HOME/cache` |
 | `FORGE_VERBOSE=1` | One line per rustc invocation: store hit or miss, and why a unit was not stored |
 | `FORGE_KEY_TRACE=<dir>` | Write what went into each store key |
