@@ -4353,7 +4353,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     #[cfg(unix)]
     if matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r" | "test" | "t" | "bench" | "check" | "c" | "clippy" | "doc" | "d" | "rustc" | "rustdoc"))
         && !parsed.cargo.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "-h" | "--help" | "--version" | "--unit-graph" | "--build-plan"))
-        && std::env::var_os("FORGE_WORKTREE_SEED").as_deref() != Some(OsStr::new("0"))
+        && std::env::var_os("FORGE_WORKTREE_SEED").as_deref() == Some(OsStr::new("1"))
     {
         let seeded = if parsed.project.is_some() || !parsed.config_args.overrides.is_empty() || target_dir_arg(&parsed.cargo).is_some()
             || cargo_config_mentions_from(&cwd, &["include"])
@@ -5636,6 +5636,7 @@ mod tests {
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_SYSROOT", "/sysroot"),
             ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_CODEGEN_THREADS", "2"),
+            ("FORGE_WORKTREE_SEED", "1"),
         ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }

@@ -322,7 +322,7 @@ forge worktree seed               # or: forge worktree seed ../other-checkout
 forge build
 ```
 
-On Unix, Forge build commands automatically try to seed a linked git worktree's empty or absent `target` from its main worktree. This uses the same dependency checks as `forge worktree seed`. Forge skips automatic seeding when the target is not the default, or with explicit `--manifest-path` or `--config` options. Set `FORGE_WORKTREE_SEED=0` to disable it, or `FORGE_VERBOSE=1` to see why it skipped.
+On Unix, set `FORGE_WORKTREE_SEED=1` to let Forge build commands try to seed a linked git worktree's empty or absent `target` from its main worktree. Automatic seeding is off for any other value or if the variable is unset. Forge uses the same dependency checks as `forge worktree seed`. Forge skips automatic seeding when the target is not the default, or with explicit `--manifest-path` or `--config` options. Set `FORGE_VERBOSE=1` to see why Forge skipped seeding when it was enabled.
 
 Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies are taken. Workspace crates and path dependencies are always rebuilt. `--force` replaces an existing target directory. Unix only.
 
@@ -405,7 +405,7 @@ Without `--big`, `forge gen` writes `N` functions. With `--big`, it instead writ
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |
 | `FORGE_RELOCATE_WORKSPACE=0` | Keep workspace crates tied to their checkout (no sharing across worktrees) |
 | `FORGE_NO_LLD=1` | Do not default native Linux GNU links to rustup's bundled `rust-lld` (on `x86_64-unknown-linux-gnu` with Rust 1.90+, also passes `-Clinker-features=-lld` to disable `rustc`'s own default; `-Clinker-features=-lld` is unstable on other Linux GNU targets). GCC <= 8 (e.g. RHEL/Rocky/Alma 8) does not accept `-fuse-ld=lld`, so users there should set `FORGE_NO_LLD=1` |
-| `FORGE_WORKTREE_SEED=0` | Disable automatic dependency seeding in linked git worktrees |
+| `FORGE_WORKTREE_SEED=1` | Enable automatic dependency seeding in linked git worktrees (off by default) |
 | `FORGE_NO_PROBE_CACHE=1` | Send Cargo's `rustc -vV` / `--print=cfg` probes to rustc every time instead of `$FORGE_HOME/cache` |
 | `FORGE_VERBOSE=1` | One line per rustc invocation: store hit or miss, and why a unit was not stored |
 | `FORGE_KEY_TRACE=<dir>` | Write what went into each store key |

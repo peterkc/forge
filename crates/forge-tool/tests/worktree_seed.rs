@@ -112,8 +112,13 @@ impl Fixture {
         (out.status.success(), String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr }).into_owned())
     }
 
-    fn forge_build(&self, dir: &str, args: &[&str]) -> String {
-        let out = self.command(env!("CARGO_BIN_EXE_forge"), dir)
+    fn forge_build(&self, dir: &str, args: &[&str], seed: Option<&str>) -> String {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_forge"), dir);
+        match seed {
+            Some(value) => cmd.env("FORGE_WORKTREE_SEED", value),
+            None => cmd.env_remove("FORGE_WORKTREE_SEED"),
+        };
+        let out = cmd
             .args(["build", "--llvm", "--no-store", "--offline", "-j", "4"])
             .args(args)
             .env("FORGE_CARGO", env!("CARGO"))
@@ -167,27 +172,45 @@ fn auto_seed_reuses_git_dependencies_but_not_path_crates() {
     // Change the path dependency before the source build so that Cargo could
     // mistake its source for fresh if Forge copied that unit.
     fs::write(two.join("member/src/lib.rs"), "pub fn v() -> i32 { 2 }").unwrap();
-    f.forge_build("main", &[]);
+    // Opting in only at the destination must not invalidate the seeded units.
+    f.forge_build("main", &[], None);
     assert!(!two.join("target").exists());
-    let log = f.forge_build("two", &[]);
+    let log = f.forge_build("two", &[], Some("1"));
     assert!(log.contains("forge: seeded"), "{log}");
     assert_eq!(f.script_runs("dep"), 1, "the dependency's build script is reused");
     let out = Command::new(two.join("target/debug/app")).output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.starts_with("42 ") && stdout.contains("/two/target/"), "{stdout}");
-    let warm = f.forge_build("two", &[]);
+    let warm = f.forge_build("two", &[], Some("1"));
     assert!(!warm.contains("forge: seeded"), "{warm}");
     assert_eq!(f.script_runs("dep"), 1);
 }
 
 #[test]
+fn auto_seed_requires_exact_opt_in() {
+    for (name, seed) in [("unset", None), ("zero", Some("0")), ("true", Some("true")), ("empty", Some(""))] {
+        // Given a source target to seed from and a fresh linked worktree.
+        let f = Fixture::new(name);
+        f.forge_build("main", &[], None);
+        assert!(!f.dir.join("two/target").exists(), "{seed:?}");
+        assert_eq!(f.script_runs("dep"), 1, "{seed:?}");
+
+        // When Forge builds without the exact opt-in, Cargo builds from scratch.
+        let log = f.forge_build("two", &[], seed);
+        assert!(!log.contains("forge: seeded") && !log.contains("worktree seed skipped:"), "{seed:?}: {log}");
+        assert_eq!(f.script_runs("dep"), 2, "{seed:?}: the linked worktree builds the dependency");
+        assert!(f.dir.join("two/target/debug/app").is_file(), "{seed:?}");
+    }
+}
+
+#[test]
 fn auto_seed_leaves_a_nonempty_target_alone() {
     let f = Fixture::new("auto-nonempty");
-    f.forge_build("main", &[]);
+    f.forge_build("main", &[], None);
     let marker = f.dir.join("two/target/mine");
     write(marker.clone(), "keep");
-    let log = f.forge_build("two", &[]);
+    let log = f.forge_build("two", &[], Some("1"));
     assert!(log.contains("worktree seed skipped:") && !log.contains("forge: seeded"), "{log}");
     assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
     assert_eq!(f.script_runs("dep"), 2);
@@ -196,7 +219,7 @@ fn auto_seed_leaves_a_nonempty_target_alone() {
 #[test]
 fn auto_seed_builds_normally_without_a_source_target() {
     let f = Fixture::new("auto-missing");
-    let log = f.forge_build("two", &[]);
+    let log = f.forge_build("two", &[], Some("1"));
     assert!(log.contains("nothing to seed from") && !log.contains("forge: seeded"), "{log}");
     assert!(!f.dir.join("main/target").exists());
     assert_eq!(f.script_runs("dep"), 1);
@@ -205,8 +228,8 @@ fn auto_seed_builds_normally_without_a_source_target() {
 #[test]
 fn auto_seed_skips_an_explicit_target_dir() {
     let f = Fixture::new("auto-override");
-    f.forge_build("main", &[]);
-    let log = f.forge_build("two", &["--target-dir", "other-target"]);
+    f.forge_build("main", &[], None);
+    let log = f.forge_build("two", &["--target-dir", "other-target"], Some("1"));
     assert!(log.contains("worktree seed skipped:") && !log.contains("forge: seeded"), "{log}");
     assert!(!f.dir.join("two/target").exists());
     assert!(f.dir.join("two/other-target/debug/app").exists());
