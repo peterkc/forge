@@ -300,3 +300,54 @@ mod half_tests {
         assert_eq!(float_minmax_bits(Type::F16, 0x7c01, 0x3c00, true), 0x3c00);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{Type, float_minmax_bits};
+
+    fn is_nan(bits: u16) -> bool {
+        ((bits >> 10) & 0x1f) == 0x1f && (bits & 0x03ff) != 0
+    }
+
+    // Decode a non-NaN value into exact multiples of 2^-24, the smallest
+    // binary16 subnormal. Use a sentinel larger than every finite magnitude.
+    fn numeric_units(bits: u16) -> i64 {
+        let exponent = (bits >> 10) & 0x1f;
+        let fraction = i64::from(bits & 0x03ff);
+        let magnitude = match exponent {
+            0 => fraction,
+            31 => i64::MAX,
+            _ => (1024 + fraction) << (exponent - 1),
+        };
+        if bits >> 15 == 1 { -magnitude } else { magnitude }
+    }
+
+    fn reference(a: u16, b: u16, maximum: bool) -> u16 {
+        match (is_nan(a), is_nan(b)) {
+            (true, true) => return a | 0x0200,
+            (true, false) => return b,
+            (false, true) => return a,
+            (false, false) => {}
+        }
+        if matches!((a, b), (0, 0x8000) | (0x8000, 0)) {
+            return if maximum { 0 } else { 0x8000 };
+        }
+        let (a_value, b_value) = (numeric_units(a), numeric_units(b));
+        if (maximum && a_value > b_value) || (!maximum && a_value < b_value) {
+            a
+        } else {
+            b
+        }
+    }
+
+    #[kani::proof]
+    fn float_minmax_binary16() {
+        let a: u16 = kani::any();
+        let b: u16 = kani::any();
+        let maximum: bool = kani::any();
+        assert_eq!(
+            float_minmax_bits(Type::F16, u128::from(a), u128::from(b), maximum),
+            u128::from(reference(a, b, maximum)),
+        );
+    }
+}
