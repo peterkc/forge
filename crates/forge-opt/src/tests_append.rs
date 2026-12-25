@@ -5,6 +5,7 @@
 //! and all its bytes, and is compared whole.
 
 use forge_interp::{Val, check_refines, run_outcome};
+use forge_ir::PgoTrust;
 use forge_ir::parse::parse_module;
 use forge_ir::print::function_to_string;
 use forge_ir::verify::{verify_function, verify_module};
@@ -430,10 +431,13 @@ fn the_batch_runs_as_often_as_the_loop_is_entered() {
     let counts: Vec<u64> = (0..f.blocks.len() as u64).map(|k| 10 + k).collect();
     f.pgo_entry_count = Some(20);
     f.pgo_block_counts = counts.clone();
+    f.blocks[entered].pgo_trust = PgoTrust::Guess;
     let new = batch(&m);
-    let (old, batched) = new.body(id).unwrap().pgo_block_counts.split_at(counts.len());
+    let f = new.body(id).unwrap();
+    let (old, batched) = f.pgo_block_counts.split_at(counts.len());
     assert_eq!(old, counts);
     assert_eq!(batched, [counts[entered]; 4]);
+    assert!(f.blocks[counts.len()..].iter().all(|b| b.pgo_trust == PgoTrust::Guess));
 }
 
 #[test]

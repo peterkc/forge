@@ -32,6 +32,7 @@ pub mod lower;
 pub mod regs;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, Triple};
+use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
 /// The AArch64 ISA.
@@ -56,6 +57,7 @@ pub struct Aarch64Isa {
     /// x18 is free for the program: Linux, but not Android (shadow call
     /// stack); Darwin and Windows reserve it.
     x18: bool,
+    ra_options: RaOptions,
 }
 
 #[derive(Default)]
@@ -85,7 +87,13 @@ impl Aarch64Isa {
         };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         let fp16_override = std::env::var("FORGE_AARCH64_FP16").ok().map(|v| v != "0");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
+        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18, ra_options: RaOptions::default() }
+    }
+
+    /// The register allocator's opt-in choices.
+    pub fn with_ra_options(mut self, options: RaOptions) -> Self {
+        self.ra_options = options;
+        self
     }
 }
 
@@ -97,7 +105,7 @@ impl TargetIsa for Aarch64Isa {
         &self.triple
     }
     fn cache_features(&self) -> Option<u64> {
-        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4)
+        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4 | self.ra_options.cache_bits() << 8)
     }
     fn dot_product(&self) -> bool {
         self.dotprod
@@ -141,6 +149,7 @@ impl TargetIsa for Aarch64Isa {
         let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
         let func = protected.as_ref().map_or(func, |(f, _)| f);
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;

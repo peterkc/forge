@@ -688,6 +688,9 @@ pub enum VecShiftOp {
     Shl,
     Ushr,
     Sshr,
+    /// Round and narrow into the low 64 bits, clearing the high half.
+    /// `size` denotes the narrow lane size.
+    Rshrn,
 }
 
 /// An operand of [`MInst::MemInline`]: a register (an address, or the
@@ -766,7 +769,7 @@ pub enum MInst {
     CCmpImm { sz: Size, rn: Reg, imm: u8, nzcv: u8, cond: Cond },
     Load { op: LoadOp, rd: Reg, mem: AMode },
     Store { op: StoreOp, rt: Reg, mem: AMode },
-    /// ldp (`op` is X64, F64 or Q128): rd1 = [mem], rd2 = [mem + size]
+    /// ldp (ldpsw for S32): rd1 = [mem], rd2 = [mem + size]
     /// (two loads if the offset does not fit).
     LoadPair { op: LoadOp, rd1: Reg, rd2: Reg, mem: AMode },
     /// stp: [mem] = rt1, [mem + size] = rt2.
@@ -848,6 +851,10 @@ pub enum MInst {
     /// rd shares acc's register (`INST_REUSE_HINT`), mov+op when rd shares
     /// none, or x16/x17-assisted save/restore of acc when rd aliases rn or rm.
     VecDotMmla { op: DotMmlaOp, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// Register-only NEON operation with an optional two-address accumulator.
+    /// The register fields in `enc` are zero. The accumulator is a reuse
+    /// hint, not an early-def constraint; emission handles an aliasing result.
+    Neon { enc: u32, rd: Reg, rn: Reg, rm: Option<Reg>, acc: Option<Reg> },
     /// One instruction given by its encoding (register fields zero) with up
     /// to four registers put into fields at `shifts`: `regs[..ndef]` are
     /// written (early defs), `regs[ndef..n]` read. Stands for an instruction
@@ -1050,6 +1057,12 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Neon { rd, rn, rm, acc, .. } => {
+                v(rd, Def);
+                if let Some(acc) = acc { v(acc, Use); }
+                v(rn, Use);
+                if let Some(rm) = rm { v(rm, Use); }
             }
             MInst::Raw { regs, n, ndef, tied, .. } => {
                 let (n, ndef) = (*n as usize + usize::from(*tied != 0), *ndef as usize);
@@ -1296,6 +1309,12 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
+            MInst::Neon { rd, rn, rm, acc, .. } => {
+                v(rd, Def);
+                if let Some(acc) = acc { v(acc, Use); }
+                v(rn, Use);
+                if let Some(rm) = rm { v(rm, Use); }
+            }
             MInst::Raw { regs, n, ndef, tied, .. } => {
                 let (n, ndef) = (n as usize + usize::from(tied != 0), ndef as usize);
                 for (i, &r) in regs.iter().enumerate().take(n) {
@@ -1454,6 +1473,7 @@ impl MInst {
                 | MInst::VecAccum { .. }
                 | MInst::VecShiftAccum { .. }
                 | MInst::VecDotMmla { .. }
+                | MInst::Neon { acc: Some(_), .. }
         )
     }
 

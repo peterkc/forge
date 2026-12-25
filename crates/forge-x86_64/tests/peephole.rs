@@ -3053,3 +3053,104 @@ fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     let cf_oz = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
     assert_eq!(cf_oz.align, 1, "-Oz function must stay 1-byte aligned");
 }
+
+#[test]
+fn compatible_nonzero_ctz_and_defined_zero_for_generic_and_bmi1() {
+    let guarded = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  brif x, block1, block2
+block1:
+  v = nonnull.i64 x
+  t = ctz.i64 v
+  z = iconst.i64 0
+  eq = icmp eq t, z
+  r = select eq, y, t
+  return r
+block2:
+  n = iconst.i64 64
+  return n
+}
+"#;
+    let arbitrary = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  t = ctz.i64 x
+  return t
+}
+"#;
+    let f = compile(guarded);
+    let g = compile(arbitrary);
+    let bmi = |ir: &str| compile(&ir.replace("export {", "export target_features \"bmi1\" {"));
+    let fb = bmi(guarded);
+    let gb = bmi(arbitrary);
+
+    // Known nonzero: generic and BMI1 both use F3 0F BC (with optional
+    // REX). Unknown zero: generic retains plain BSF + CMOVE, BMI1 may
+    // use TZCNT directly because its zero result is defined.
+    let prefixed = |cf: &CompiledFunction| {
+        cf.code.windows(4).any(|w| w[0] == 0xf3 && (0x40..=0x4f).contains(&w[1]) && w[2..] == [0x0f, 0xbc])
+            || count(&cf.code, &[0xf3, 0x0f, 0xbc]) != 0
+    };
+    assert!(prefixed(&f) && prefixed(&fb) && prefixed(&gb));
+    assert!(!prefixed(&g));
+    assert_eq!(count(&g.code, &[0x0f, 0x44]), 1);
+    assert_eq!(count(&gb.code, &[0x0f, 0x44]), 0);
+
+    let mut cases = vec![(0, 101, 64), (1, 101, 101), (3, 101, 101)];
+    cases.extend((1..64).map(|n| (1u64 << n, 101, n)));
+    let mut arbitrary_cases = vec![(0, 0, 64), (1, 0, 0), (3, 0, 0)];
+    arbitrary_cases.extend((1..64).map(|n| (1u64 << n, 0, n)));
+    // The generic encoding executes on either CPU class; on older x86
+    // the result-dependent select also checks that we did not use BSF's
+    // different condition flags. Only run forced-BMI code on BMI1 hosts.
+    let mut refs = vec![(&f, Run::Values(cases.clone())), (&g, Run::Values(arbitrary_cases.clone()))];
+    #[cfg(target_arch = "x86_64")]
+    let bmi1 = std::arch::is_x86_feature_detected!("bmi1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let bmi1 = false;
+    if bmi1 {
+        refs.extend([(&fb, Run::Values(cases)), (&gb, Run::Values(arbitrary_cases))]);
+    }
+    run("compatible-ctz", &refs);
+}
+
+#[test]
+fn dynamic_bit_set_and_test_wrap_32_and_64_bit_counts() {
+    let mut functions = Vec::new();
+    for ty in ["i32", "i64"] {
+        let bits = if ty == "i32" { 32 } else { 64 };
+        let mask = if bits == 32 { u64::from(u32::MAX) } else { u64::MAX };
+        let inputs = [0, 1, 0xfeed_face_1234_5678, u64::MAX, 1 << 63];
+        let counts = (0..130).chain([255, 256, u64::MAX, 1 << 63]);
+        for operation in ["set", "test", "clear"] {
+            let combine = match operation {
+                "set" if bits == 32 => "  r = bor x, m\n  z = uext.i64 r",
+                "set" => "  z = bor x, m",
+                "test" => "  b = band x, m\n  c = icmp ne b, zval\n  z = uext.i64 c",
+                _ => "  b = band x, m\n  c = icmp eq b, zval\n  z = uext.i64 c",
+            };
+            let src = format!("func @f(i64, i64) -> i64 export {{\nblock0(a: i64, n: i64):\n  zero = iconst.i64 0\n  zval = iconst.{ty} 0\n  x = {}\n  k = {}\n  one = iconst.{ty} 1\n  m = ishl one, k\n{combine}\n  return z\n}}",
+                if bits == 32 { "trunc.i32 a" } else { "iadd a, zero" },
+                if bits == 32 { "trunc.i32 n" } else { "iadd n, zero" });
+            let f = compile(&src);
+            let opcode = if operation == "set" { 0xab } else { 0xa3 };
+            assert_eq!(count(&f.code, &[0x0f, opcode]), 1, "{ty} {operation}: {:02x?}", f.code);
+            let mut cases = Vec::new();
+            for a in inputs {
+                for n in counts.clone() {
+                    let bit = 1u64 << (n % bits);
+                    let want = match operation {
+                        "set" => (a | bit) & mask,
+                        "test" => u64::from((a & mask & bit) != 0),
+                        _ => u64::from((a & mask & bit) == 0),
+                    };
+                    cases.push((a, n, want));
+                }
+            }
+            functions.push((f, Run::Values(cases)));
+        }
+    }
+    let refs: Vec<_> = functions.iter().map(|(f, cases)| (f, cases.clone())).collect();
+    run("dynamic_bitops", &refs);
+}

@@ -479,6 +479,189 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     changed
 }
 
+/// Sink a single-use readonly scalar bound to a nested probe's comparison,
+/// where x86 can consume it as a memory operand instead of keeping a GPR
+/// live throughout the outer loop. This deliberately runs after LICM.
+pub(crate) fn sink_probe_bounds(f: &mut Function, cx: &PassCtx) -> bool {
+    if !cx.decls.x86_64 || cx.level != crate::OptLevel::O3 || f.opt_size != OptSize::None {
+        return false;
+    }
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
+    if !li.loops.iter().any(|l| l.parent.is_some()) {
+        return false;
+    }
+    let is_bound = |f: &Function, b: Block, i: Inst| {
+        matches!(*f.inst(i), InstData::Load { ty: Type::I32, flags, addr, .. }
+            if flags.contains(MemFlags::READONLY) && flags.contains(MemFlags::NOTRAP)
+                && !flags.contains(MemFlags::VOLATILE) && li.block_loop[b.index()].is_none()
+                && f.block_params(entry).contains(&f.resolve(addr)))
+    };
+    if !f.layout_insts().any(|(b, i)| is_bound(f, b, i)) {
+        return false;
+    }
+    let mut users = vec![SmallVec::<[(Block, Inst); 2]>::new(); f.values.len()];
+    for (b, i) in f.layout_insts() {
+        f.for_each_arg(i, |v| users[f.resolve(v).index()].push((b, i)));
+    }
+    let mut moves = Vec::new();
+    for (b, i) in f.layout_insts() {
+        if !is_bound(f, b, i) {
+            continue;
+        }
+        let bound_users = &users[f.first_result(i).index()];
+        let Some(&(t, u)) = bound_users.iter().find(|&&(_, u)| matches!(f.inst(u), InstData::Icmp { .. })) else { continue };
+        let mut cold = None;
+        if bound_users.len() != 1 {
+            // Bounds diagnostics may widen the length for panic_bounds_check.
+            // Reload only on the cold edge so the hot compare can still fold.
+            let [(_, a), (_, b2)] = bound_users.as_slice() else { continue };
+            let ext = if *a == u { *b2 } else { *a };
+            if !matches!(f.inst(ext), InstData::Unary { op: UnaryOp::Uext, .. }) { continue; }
+            let [(cb, cu)] = users[f.first_result(ext).index()].as_slice() else { continue };
+            if !f.blocks[cb.index()].cold || !ana.dt().dominates(t, *cb)
+                || *cb == t || !matches!(f.inst(*cu), InstData::Jump { .. } | InstData::Call { .. })
+                || !f.block_insts(b).contains(&ext)
+            {
+                continue;
+            }
+            cold = Some((ext, *cb, *cu));
+        }
+        let Some(inner) = li.block_loop[t.index()] else { continue };
+        let Some(outer) = li.loops[inner as usize].parent else { continue };
+        let InstData::Icmp { args, .. } = *f.inst(u) else { continue };
+        let other = if f.resolve(args[0]) == f.first_result(i) { args[1] } else { args[0] };
+        let Some(other_def) = f.value_inst(f.resolve(other)) else { continue };
+        if !f.block_insts(t).contains(&other_def) || !matches!(f.inst(other_def), InstData::Load { .. }) {
+            continue;
+        }
+        let [(cb, branch)] = users[f.first_result(u).index()].as_slice() else { continue };
+        if *cb != t || !matches!(f.inst(*branch), InstData::Brif { .. }) {
+            continue;
+        }
+        if !li.loops[outer as usize].blocks.iter().any(|&lb| f.block_insts(lb).iter().any(|&inst| {
+            matches!(f.inst(inst), InstData::Load { ty, .. } if ty.is_vector())
+        })) {
+            continue;
+        }
+        moves.push((b, i, t, u, cold));
+    }
+    for &(b, i, t, u, cold) in &moves {
+        if let Some((ext, cb, cu)) = cold {
+            let (reload, v) = make1(f, *f.inst(i), Type::I32);
+            f.copy_loc(i, reload);
+            f.map_args(ext, |_| v);
+            f.blocks[b.index()].insts.retain(|&j| j != ext);
+            let at = f.block_insts(cb).iter().position(|&j| j == cu).unwrap();
+            f.blocks[cb.index()].insts.splice(at..at, [reload, ext]);
+        }
+        f.blocks[b.index()].insts.retain(|&j| j != i);
+        let at = f.block_insts(t).iter().position(|&j| j == u).unwrap();
+        f.blocks[t.index()].insts.insert(at, i);
+    }
+    !moves.is_empty()
+}
+
+/// The constants an immediate holds that a warm block makes and compares with,
+/// and that a cold block also reads, in layout order.
+fn constants_compared_and_read_cold(f: &Function) -> Vec<(Block, Inst, Value)> {
+    let mut found = Vec::new();
+    let mut cold_reads: Option<BitSet> = None;
+    for &b in f.layout.iter().filter(|b| f.blocks[b.index()].cold) {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if matches!(f.value_inst_data(v), Some(InstData::Iconst { .. })) {
+                    cold_reads.get_or_insert_with(|| BitSet::new(f.values.len())).insert(v.index());
+                }
+            });
+        }
+    }
+    let Some(cold_reads) = cold_reads else { return found };
+    let mut compared = BitSet::new(f.values.len());
+    let mut here: SmallVec<[(Inst, Value); 8]> = SmallVec::new();
+    for &b in f.layout.iter().filter(|b| !f.blocks[b.index()].cold) {
+        here.clear();
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Iconst { ty, imm }
+                    if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+                        && (ty != Type::I64 || imm == imm as i32 as i64)
+                        && cold_reads.contains(f.first_result(i).index()) =>
+                {
+                    here.push((i, f.first_result(i)));
+                }
+                InstData::Icmp { args, .. } if !here.is_empty() => {
+                    for a in args {
+                        compared.insert(f.resolve(a).index());
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.extend(here.iter().filter(|c| compared.contains(c.1.index())).map(|&(i, v)| (b, i, v)));
+    }
+    found
+}
+
+/// A tag constant can feed an immediate-only comparison on the hot path
+/// and a cold panic diagnostic. Keeping that SSA value live for the panic
+/// otherwise makes x86 materialize it in a GPR on every successful iteration.
+/// Rematerialize it in the cold block instead, leaving the hot immediate
+/// use undisturbed. Run after block placement has marked the cold region.
+pub(crate) fn clone_cold_cmp_constants(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64 || f.opt_size.level() != 0
+    {
+        return false;
+    }
+    let candidates = constants_compared_and_read_cold(f);
+    if candidates.is_empty() { return false; }
+    let mut nth = vec![usize::MAX; f.values.len()];
+    for (k,c) in candidates.iter().enumerate() { nth[c.2.index()]=k; }
+    let mut uses = vec![SmallVec::<[(Block,Inst);2]>::new(); candidates.len()];
+    for (b,i) in f.layout_insts() {
+        f.for_each_arg(i, |v| if let Some(u)=uses.get_mut(nth[f.resolve(v).index()]) {u.push((b,i))});
+    }
+    let mut plans = Vec::new();
+    for ((b,i,v),uses) in candidates.into_iter().zip(&uses) {
+        let mut has_cmp=false;
+        let mut cold=SmallVec::<[Block;4]>::new();
+        let mut ok=true;
+        for &(ub,u) in uses {
+            if f.blocks[ub.index()].cold {
+                if !cold.contains(&ub) {
+                    if cold.len()==4 {ok=false;break;}
+                    cold.push(ub);
+                }
+            } else if ub==b && matches!(f.inst(u), InstData::Icmp { .. }) {
+                has_cmp=true;
+            } else {ok=false;break;}
+        }
+        if ok && has_cmp && !cold.is_empty() {plans.push((i,v,cold,uses));}
+    }
+    for (i,v,cold,uses) in &plans {
+        for &b in cold {
+            let (ci,cv)=make1(f,*f.inst(*i),f.value_type(*v));
+            f.copy_loc(*i,ci);
+            let mut changed=SmallVec::<[Inst;4]>::new();
+            for &(ub,u) in *uses {
+                if ub!=b || changed.contains(&u) {continue;}
+                changed.push(u);
+                if f.inst(u).is_terminator() || f.inst(u).is_call() {
+                    crate::thread::clone_lists(f,u);
+                }
+                resolve_args(f,u);
+                f.map_args(u, |old| if old==*v {cv} else {old});
+            }
+            let at=f.block_insts(b).iter().position(|i|changed.contains(i)).unwrap();
+            let at = at.min(f.end_insert_pos(b));
+            f.blocks[b.index()].insts.insert(at,ci);
+        }
+    }
+    !plans.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +677,157 @@ mod tests {
         let changed = crate::run_pass("sink", m.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&m).unwrap();
         (orig, m, changed)
+    }
+
+    #[test]
+    fn nested_probe_bound_sinks_to_compare_and_cold_diagnostic() {
+        let ir = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = load.i32 readonly notrap scoped v0+8
+  v4 = uext.i64 v3
+  v5 = iconst.i16 1
+  jump block1
+block1:
+  v6 = load.v128 notrap v1
+  v7 = vbitmask.i8x16 v6
+  v8 = trunc.i16 v7
+  brif v8, block2(v8), block6
+block2(v9: i16):
+  v10 = load.i32 notrap v2
+  v11 = icmp ult v10, v3
+  brif v11, block3, block5
+block3:
+  v12 = isub v9, v5
+  brif v12, block2(v12), block4
+block4:
+  jump block1
+block5: cold
+  jump block7(v4)
+block7(v13: i64): cold
+  return v13
+block6:
+  return v0
+}
+"#;
+        for (flags, expected) in [("readonly notrap scoped", true), ("readonly scoped", false), ("notrap", false),
+            ("readonly notrap volatile", false)] {
+            let mut m = parse_module(&ir.replace("readonly notrap scoped", flags)).unwrap();
+            verify_module(&m).unwrap();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let changed = sink_probe_bounds(f, &cx);
+            assert_eq!(changed, expected, "{flags}");
+            if expected {
+                let loads: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { offset: 8, .. })).collect();
+                assert_eq!(loads.len(), 2);
+                assert!(loads.iter().all(|&(b, _)| Some(b) != f.entry_block()));
+                assert!(loads.iter().any(|&(b, _)| f.blocks[b.index()].cold));
+            }
+            verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn cold_diagnostic_constant_is_not_live_on_the_hot_compare() {
+        let src=r#"
+func @f(i64, i8) -> i64 export {
+block0(x: i64, rare: i8):
+  k = iconst.i64 278
+  eq = icmp eq x, k
+  brif eq, block1, block2
+block1:
+  brif rare, block3, block2
+block2:
+  return x
+block3: cold
+  jump block4(k)
+block4(c: i64): cold
+  return c
+}
+"#;
+        for (from,to,expected) in [
+            ("k = iconst.i64 278","k = iconst.i64 278",true),
+            ("k = iconst.i64 278","k = iconst.i64 4294967296",false),
+            ("block3: cold","block3:",false),
+            ("return x","return k",false),
+            ("icmp eq x, k","icmp eq k, x",true),
+            ("jump block4(k)","s = bxor x, k\n  jump block4(s)",true),
+            // Nothing cold reads it, or the compare is in another block.
+            ("jump block4(k)","jump block4(x)",false),
+            ("eq = icmp eq x, k\n  brif eq, block1, block2\nblock1:\n  brif rare,",
+                "brif rare, block1, block2\nblock1:\n  eq = icmp eq x, k\n  brif eq,",false),
+        ] {
+            let before=parse_module(&src.replace(from,to)).unwrap();
+            verify_module(&before).unwrap();
+            let mut m=before.clone();
+            m.decls.x86_64=true;
+            let id=m.decls.func_by_name("f").unwrap();
+            let cx=PassCtx{decls:&m.decls,level:crate::OptLevel::O3,attrs:None};
+            let f=m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(clone_cold_cmp_constants(f,&cx),expected,"{to}");
+            verify_module(&m).unwrap();
+            let f=m.body(id).unwrap();
+            let n=f.layout_insts().filter(|&(_,i)|matches!(f.inst(i),InstData::Iconst{..})).count();
+            assert_eq!(n,if expected {2}else{1});
+            for x in [0,277,278,279,4294967296] {
+                for rare in [0,1] {
+                    let inputs=[Val::u64(x),Val::i8(rare)];
+                    let mut a=Interpreter::new(&before);let mut b=Interpreter::new(&m);
+                    assert_eq!(a.call(id,&inputs).unwrap(),b.call(id,&inputs).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cold_compare_constant_is_available_on_the_invoke_unwind_edge() {
+        // Two calls share the pad so its argument survives simplification at -O3.
+        let mut m = parse_module(r#"
+unwind
+decl @thrower(i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(x: i64, rare: i64):
+  k = iconst.i64 278
+  eq = icmp eq x, k
+  brif eq, block3, block1
+block1:
+  brif rare, block6, block2
+block2:
+  return x
+block3: cold
+  t = call @thrower(rare)
+  invoke block4, catch block5(k)
+block4:
+  return t
+block5(c: i64): cold
+  p = landingpad
+  r = iadd p, c
+  return r
+block6: cold
+  u = call @thrower(x)
+  invoke block7, catch block5(rare)
+block7:
+  return u
+}
+"#).unwrap();
+        m.decls.x86_64 = true;
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(crate::run_pass("layout", f, &cx));
+
+        // The unwind edge leaves at the call. Check that the argument was
+        // cloned into the calling block and let the verifier check its order.
+        assert!(f.layout_insts().any(|(b, i)| {
+            let InstData::Invoke { unwind, .. } = *f.inst(i) else { return false };
+            let [arg] = f.list(unwind.args) else { return false };
+            f.value_inst(*arg).is_some_and(|def| f.block_insts(b).contains(&def))
+        }), "{f}");
+        verify_module(&m).unwrap();
     }
 
     #[test]

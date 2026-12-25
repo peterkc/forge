@@ -347,19 +347,27 @@ fn is_deferred_target(t: &str) -> bool {
             && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
 }
 
-fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, mut name: &'a str) -> Profile<'a> {
+fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, name: &'a str) -> Profile<'a> {
     let profiles = manifest.and_then(|doc| doc.get("profile"));
     let mut settings = Profile::default();
-    let mut release = None;
+    let mut next = Some(name);
+    let mut seen_profiles = HashSet::new();
     let mut seen_star = false;
     let mut seen_pkgs: HashSet<&str> = HashSet::new();
-    for _ in 0..8 {
-        release = release.or(match name {
-            "release" | "bench" => Some(true),
-            "dev" | "test" => Some(false),
+    while let Some(name) = next {
+        let profile = profiles.and_then(|p| p.get(name));
+        // Cargo supplies these parents even without a [profile.bench] or
+        // [profile.test] table. An explicit inherits takes precedence.
+        next = profile.and_then(|p| p.get("inherits")).and_then(|v| v.as_str()).or(match name {
+            "bench" => Some("release"),
+            "test" => Some("dev"),
             _ => None,
         });
-        let Some(profile) = profiles.and_then(|p| p.get(name)) else { break };
+        if next.is_some() && !seen_profiles.insert(name) {
+            break; // Let Cargo diagnose the cycle.
+        }
+        settings.release = name == "release";
+        let Some(profile) = profile else { continue };
         settings.panic = settings.panic.or_else(|| profile.get("panic").and_then(|v| v.as_str()));
         settings.lto = settings.lto.or_else(|| {
             let lto = profile.get("lto")?;
@@ -386,12 +394,9 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
                 }
             }
         }
-        let Some(parent) = profile.get("inherits").and_then(|v| v.as_str()) else { break };
-        name = parent;
     }
     settings.eager_crates.sort();
     settings.eager_crates.dedup();
-    settings.release = release.unwrap_or(false);
     settings
 }
 
@@ -851,6 +856,47 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
         }
     }
     nearest?.canonicalize().ok()
+}
+
+/// The root of the workspace Cargo builds the package at or above `dir` in,
+/// canonical. [`workspace_root`] knows neither `exclude` nor
+/// `package.workspace`: use this where a root that is too high up would do
+/// harm. `Err` when Cargo finds none, or an inconsistent one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn cargo_workspace_root(dir: &Path) -> Result<PathBuf, String> {
+    // Asked for an installed toolchain, rustup before 1.28 also downloads the
+    // components and targets that the project's file lists, and fails when it
+    // cannot. This question does not need them.
+    let installed = || {
+        if std::env::var_os("RUSTUP_TOOLCHAIN").is_some_and(|name| !name.is_empty()) {
+            return None;
+        }
+        let (_, name) = project_toolchain(dir)?;
+        toolchain_dirs(&rustup_home(), &name).iter().find_map(|dir| Toolchain::in_dir(dir, Source::Project))
+    };
+    // Tools that the user names are used as given, or not at all: a broken one
+    // is not replaced. rustup's own proxies ask rustup, like no name at all.
+    let cargo = std::env::var_os("FORGE_CARGO").map(PathBuf::from);
+    let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from);
+    let rustc = rustc.or_else(|| Some(cargo.as_ref()?.with_file_name("rustc")));
+    let named = cargo.iter().chain(&rustc).any(|tool| !resolve_tool(tool.as_os_str()).is_some_and(|tool| is_rustup_proxy(&tool)));
+    let tc = find_toolchain_in(None, dir).or_else(|e| {
+        if named {
+            return Err(e);
+        }
+        installed().ok_or_else(|| format!("{e}; a toolchain that the project names must be installed first"))
+    })?;
+    let mut query = Command::new(&tc.cargo);
+    query.current_dir(dir).args(["locate-project", "--workspace", "--message-format", "plain"]);
+    let out = crate::child::output(&mut query).map_err(|e| format!("cargo locate-project: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let manifest = String::from_utf8(out.stdout).map_err(|e| format!("cargo locate-project: {e}"))?;
+    Path::new(manifest.trim_end_matches('\n'))
+        .parent()
+        .and_then(|root| root.canonicalize().ok())
+        .ok_or_else(|| format!("cargo locate-project: unexpected answer {manifest:?}"))
 }
 
 #[cfg(not(test))]
@@ -1743,7 +1789,7 @@ fn tool_file_identity(path: &Path, h: &mut Hasher) -> Option<()> {
 
 /// Atomically writes a small cache file under `$FORGE_HOME/cache` so parallel
 /// builds across worktrees never observe a half-written cache entry.
-fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     store::with_private_parent(path, || {
         let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3878,6 +3924,9 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     if let Some(mac) = reason.strip_prefix(crate::wrapper::HOST_LIB_REASON) {
         return format!("forge: warning: `{krate}` (a host library of the proc-macro {mac}) is compiled with LLVM");
     }
+    if let Some(what) = restored_crash(krate, reason) {
+        return format!("forge: warning: {what}: using LLVM for that crate in this build only, and continuing");
+    }
     let what = backend_failure(krate, reason);
     if earlier {
         format!("forge: warning: {what} in an earlier build: `{krate}` is compiled with LLVM")
@@ -3918,14 +3967,14 @@ fn lto_off_warning(profile: &str, lto: Option<&str>, user_set_lto: bool) -> Opti
     })
 }
 
-/// Front-end decision for `FORGE_LTO` and `CARGO_PROFILE_<PROFILE>_LTO` when
+/// Front-end decision for `FORGE_LTO` and Cargo's profile LTO setting when
 /// invoking Cargo under the Forge backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LtoPlan {
     /// `Some(Some(v))` sets `FORGE_LTO=v`, `Some(None)` removes `FORGE_LTO`
     /// from Cargo's environment, and `None` leaves the inherited value as-is.
     forge_lto: Option<Option<&'static str>>,
-    /// Whether to pass `CARGO_PROFILE_<PROFILE>_LTO=false` so Cargo omits
+    /// Whether to set the profile's `lto = false` so Cargo omits
     /// `-C lto` / `-C lto=off` (keeping Forge's per-crate CGU merge).
     force_cargo_lto_false: bool,
     /// Whether to warn that the profile sets `lto = "off"`.
@@ -3962,6 +4011,29 @@ fn plan_forge_lto(
     LtoPlan { forge_lto, force_cargo_lto_false, warn_lto_off }
 }
 
+impl LtoPlan {
+    fn apply_cargo_lto(self, cmd: &mut Command, args: &mut Vec<String>, parsed: &CargoArgs, var: &str) {
+        // Cargo also reads CARGO_PROFILE_RELEASE_LTO_LTO as a child of
+        // profile.release.lto. Both '-' and '_' become separators. Keep
+        // such names in one quoted TOML key, after validating the name.
+        let profile = &parsed.profile;
+        if profile.contains(['-', '_']) && profile_dir_name(profile).is_some() {
+            let value = if self.force_cargo_lto_false {
+                "false"
+            } else if effective_env(cmd, var).as_deref() == Some(OsStr::new("off")) {
+                "'off'"
+            } else {
+                return;
+            };
+            cmd.env_remove(var);
+            // `run` can take program arguments even without a `--`.
+            args.insert(parsed.subcommand_at + 1, format!("--config=profile.'{profile}'.lto={value}"));
+        } else if self.force_cargo_lto_false {
+            cmd.env(var, "false");
+        }
+    }
+}
+
 fn exdev_note(text: &str) -> Option<String> {
     let store = text
         .lines()
@@ -3972,30 +4044,51 @@ fn exdev_note(text: &str) -> Option<String> {
     ))
 }
 
+fn show_build_summary(parsed: &CargoArgs) -> bool {
+    !parsed.quiet && !matches!(parsed.subcommand.as_deref(), Some("run" | "r"))
+}
+
 /// Once per build: the scheduler held compilations back for memory (its
 /// `memwait` lines), why, and how to turn that off. Silent parallelism
 /// drops read as a slow machine. Sizes are in GiB, the unit of
 /// `FORGE_MAX_MEMORY` (`8G` is 8 GiB).
-fn memory_note(text: &str) -> Option<String> {
+fn memory_notes(text: &str) -> Vec<String> {
     use crate::size::human;
     let (mut units, mut ms, mut low, mut budget) = (0u64, 0u64, None::<u64>, None::<u64>);
+    let mut heavy = BTreeMap::<u64, (u64, u64)>::new();
     for line in text.lines() {
         let mut fields = line.split('\t');
-        let (Some(kind), Some(_), Some(bytes), Some(wait), Some(why), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        if fields.next() != Some(scheduler::MEMORY_WAIT) {
+            continue;
+        }
+        let (Some(_), Some(value), Some(wait), Some(why), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
-        let (true, Ok(bytes), Ok(wait)) = (kind == scheduler::MEMORY_WAIT, bytes.parse::<u64>(), wait.parse::<u64>()) else { continue };
-        units += 1;
-        ms += wait;
+        let (Ok(value), Ok(wait)) = (value.parse::<u64>(), wait.parse::<u64>()) else {
+            continue;
+        };
         match why {
-            "low" => low = Some(low.map_or(bytes, |b| b.min(bytes))),
-            _ => budget = Some(bytes),
+            "low" => low = Some(low.map_or(value, |b| b.min(value))),
+            "budget" => budget = Some(value),
+            "heavy" if value > 0 => {
+                let (count, total) = heavy.entry(value).or_default();
+                *count += 1;
+                *total = total.saturating_add(wait);
+                continue;
+            }
+            _ => continue,
         }
+        units += 1;
+        ms = ms.saturating_add(wait);
     }
     let secs = ms as f64 / 1000.0;
-    match (low, budget) {
+    let pressure = match (low, budget) {
         (Some(available), Some(budget)) => Some(format!(
             "forge: note: memory ran low ({} available) and the scheduler's memory budget ({}) was full, so fewer rustc ran at once: {units} waited {secs:.1} s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off",
             human(available),
@@ -4010,7 +4103,15 @@ fn memory_note(text: &str) -> Option<String> {
             human(budget)
         )),
         (None, None) => None,
+    };
+    let mut notes: Vec<_> = pressure.into_iter().collect();
+    for (limit, (count, total)) in heavy {
+        let secs = total as f64 / 1000.0;
+        notes.push(format!(
+            "forge: note: {count} rustc waited {secs:.1} s in all because the scheduler limited heavy crates to {limit} at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
+        ));
     }
+    notes
 }
 
 fn s3_note(text: &str) -> Option<String> {
@@ -4039,6 +4140,13 @@ fn s3_note(text: &str) -> Option<String> {
             "forge: warning: remote S3 cache error ({reason}); fell back to local compilation"
         ))
     }
+}
+
+/// rustc crashed on `krate` with a session the store restored: said without
+/// naming the backend, which that does not incriminate.
+fn restored_crash(krate: &str, reason: &str) -> Option<String> {
+    let how = reason.strip_prefix(crate::wrapper::RESTORED_REASON)?;
+    Some(format!("rustc crashed on `{krate}` with an incremental session restored from the store (it {how})"))
 }
 
 /// What the Forge backend did on `krate`: it panicked, or does not support
@@ -4459,11 +4567,13 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     trace.enter(FrontSpan::ArgsAndAlias);
     let (mut parsed, is_plain_alias, expanded_external) = match expand_alias_outcome(args) {
         AliasExpansion::Build(p) => (*p, true, None),
-        AliasExpansion::External(expanded) => (parse_cargo_args(&expanded), false, Some(expanded)),
+        AliasExpansion::External(expanded) => (parse_cargo_args(&expanded.args), false, Some(expanded)),
         AliasExpansion::Plain => (parse_cargo_args(args), true, None),
         AliasExpansion::None => (parse_cargo_args(args), false, None),
     };
-    let effective_args = expanded_external.as_deref().unwrap_or(args);
+    let (effective_args, alias_starts) = expanded_external
+        .as_ref()
+        .map_or((args, &[][..]), |e| (&e.args[..], &e.alias_starts[..]));
     if parsed.toolchain.is_none() {
         parsed.toolchain = plugin_explicit_toolchain();
     }
@@ -4502,13 +4612,19 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         };
         if !builtin
             && !is_plain_alias
-            && let Some(ext) = direct_external_subcommand(effective_args)
+            && let Some(ext) = direct_external_subcommand(effective_args, alias_starts)
             && let Ok(forge_exe) = std::env::current_exe()
         {
             let tc_bin = resolve_tc_bin(ext.toolchain.or(parsed.toolchain.as_deref()));
             if let Some(plugin) = find_external_subcommand(ext.subcommand, &cargo_bin, tc_bin.as_deref()) {
+                if let Err(code) = check_cargo_globals(&cargo_bin, &ext) {
+                    return code;
+                }
                 let mut cmd = Command::new(plugin);
                 cmd.args(ext.args).env("CARGO", forge_exe).env(ENV_FROM_PLUGIN, "1");
+                if let Some(dir) = ext.directory {
+                    cmd.current_dir(dir);
+                }
                 if !from_plugin() {
                     for &(var, snapshot, _) in PLUGIN_TOOL_VARS {
                         match std::env::var_os(var) {
@@ -4559,7 +4675,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             eprintln!(
                 "{}",
                 refused_error(&format!(
-                    "external subcommand `{sub}` would run through plain cargo and bypass Forge (move global cargo flags after `{sub}`)"
+                    "external subcommand `{sub}` would run through plain cargo and bypass Forge (move the flags before `{sub}` after it)"
                 ))
             );
             return 101;
@@ -4603,16 +4719,27 @@ struct DirectExternal<'a> {
     no_llvm_fallback: bool,
     host_macros: Option<bool>,
     explain_misses: bool,
+    /// Cargo parses the command line and each alias separately.
+    globals: Vec<&'a str>,
+    alias_globals: Vec<Vec<&'a str>>,
+    /// Only a command-line `-C` changes the directory before alias expansion.
+    directory: Option<&'a str>,
 }
 
-/// Parses `[+toolchain] [-q|--quiet|--no-llvm-fallback|--host-macros|--no-host-macros|--explain-misses]... <subcmd> [args...]`
-/// when `<subcmd>` is a candidate third-party Cargo subcommand that can be
-/// launched directly with `CARGO=<forge>` without altering any argument after
-/// `<subcmd>`.
+/// Parses `[+toolchain] [global options]... <subcmd> [args...]` when `<subcmd>`
+/// is a candidate third-party Cargo subcommand that can be launched directly
+/// with `CARGO=<forge>` without altering any argument after `<subcmd>`.
 ///
-/// Returns `None` when global Cargo options such as `-C`, `--config`, or `-Z`
-/// precede `<subcmd>`, so those continue through `cargo`.
-fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
+/// Cargo reads its global options (`--offline`, `--config`, `-Z`, ...) itself
+/// and does not pass them on to the subcommand; only `-C` has an effect on it.
+/// Keep each parse separate for [`check_cargo_globals`].
+///
+/// Returns `None` for an option that is neither Forge's nor one of those, so
+/// that Cargo reports it (or answers it, such as `--list`).
+fn direct_external_subcommand<'a>(
+    args: &'a [String],
+    mut alias_starts: &[usize],
+) -> Option<DirectExternal<'a>> {
     let mut i = 0;
     let toolchain = if let Some(tc) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         i = 1;
@@ -4623,9 +4750,47 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
     let mut no_llvm_fallback = false;
     let mut host_macros = None;
     let mut explain_misses = false;
+    let mut typed = Vec::new();
+    let mut alias_globals = Vec::with_capacity(alias_starts.len());
+    let mut directory = None;
     while let Some(arg) = args.get(i).map(String::as_str) {
+        // An alias with no options has the same start as the next one.
+        while alias_starts.first() == Some(&i) {
+            alias_globals.push(Vec::new());
+            alias_starts = &alias_starts[1..];
+        }
+        let command_line = alias_globals.is_empty();
+        let globals = alias_globals.last_mut().unwrap_or(&mut typed);
         match arg {
-            "-q" | "--quiet" => i += 1,
+            "--quiet" | "--verbose" | "--offline" | "--locked" | "--frozen" => {
+                globals.push(arg);
+                i += 1;
+            }
+            // `-q`, `-v`, `-vv`, `-qv`
+            a if a.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.chars().all(|c| matches!(c, 'q' | 'v'))) => {
+                globals.push(arg);
+                i += 1;
+            }
+            // Cargo prints the unstable flags and exits before dispatching a subcommand.
+            "-Zhelp" | "-Z=help" => return None,
+            "--color" | "--config" | "-C" | "-Z" => {
+                let value = args.get(i + 1)?;
+                if arg == "-Z" && value == "help" {
+                    return None;
+                }
+                if arg == "-C" && command_line {
+                    directory = Some(value.as_str());
+                }
+                globals.extend([arg, value.as_str()]);
+                i += 2;
+            }
+            a if ["--color=", "--config=", "-C", "-Z"].iter().any(|flag| a.starts_with(flag)) => {
+                if command_line && let Some(dir) = a.strip_prefix("-C") {
+                    directory = Some(dir.strip_prefix('=').unwrap_or(dir));
+                }
+                globals.push(arg);
+                i += 1;
+            }
             "--no-llvm-fallback" => {
                 no_llvm_fallback = true;
                 i += 1;
@@ -4654,11 +4819,73 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
                     no_llvm_fallback,
                     host_macros,
                     explain_misses,
+                    globals: typed,
+                    alias_globals,
+                    directory,
                 });
             }
         }
     }
     None
+}
+
+/// Ask Cargo to check each set of global options before starting a plugin.
+/// `version` applies the options without needing a project. `--help` only
+/// checks their syntax, as Cargo does for intermediate alias expansions.
+fn check_cargo_globals(cargo_bin: &Path, ext: &DirectExternal) -> Result<(), i32> {
+    let check = |globals: &[&str], dir: Option<&str>, action: &str, verbosity: Option<&str>| {
+        let mut cmd = Command::new(cargo_bin);
+        if let Some(tc) = ext.toolchain {
+            cmd.arg(format!("+{tc}"));
+        }
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        cmd.args(globals)
+            .arg(action)
+            .args(verbosity)
+            .stdout(Stdio::null());
+        clear_plugin_env(&mut cmd);
+        match finish(crate::child::status(&mut cmd)) {
+            0 => Ok(()),
+            code => Err(code),
+        }
+    };
+
+    // A single quiet or verbose flag on its own needs no Cargo process.
+    let trivial = |flags: &[&str]| matches!(flags, [] | ["-q" | "--quiet" | "-v" | "--verbose"]);
+    if !trivial(&ext.globals) {
+        check(&ext.globals, None, "version", None)?;
+    }
+    let Some((last, intermediate)) = ext.alias_globals.split_last() else {
+        return Ok(());
+    };
+    for flags in intermediate {
+        if !trivial(flags) {
+            check(flags, ext.directory, "--help", None)?;
+        }
+    }
+
+    // Cargo parses an alias's -C (including duplicate checks) but never
+    // changes directory a second time.
+    let mut flags = Cow::Borrowed(last);
+    if let Some(i) = flags.iter().position(|a| a.starts_with("-C")) {
+        check(&flags, ext.directory, "--help", None)?;
+        let len = if flags[i] == "-C" { 2 } else { 1 };
+        flags.to_mut().drain(i..i + len);
+    }
+    // Cargo combines verbosity from the command line and final alias only.
+    // Put the typed flag after `version` so Cargo accepts -q on both sides
+    // but still diagnoses a conflict between -q and -v in either order.
+    let verbosity = ext
+        .globals
+        .iter()
+        .copied()
+        .find(|a| matches!(*a, "-q" | "--quiet" | "--verbose") || a.starts_with("-v"));
+    if !trivial(&flags) || (!flags.is_empty() && verbosity.is_some()) {
+        check(&flags, ext.directory, "version", verbosity)?;
+    }
+    Ok(())
 }
 
 /// Locates `cargo-<subcommand>` using Cargo's external subcommand search order:
@@ -4785,6 +5012,13 @@ fn scan_raw_head(args: &[String]) -> Option<RawHead> {
 }
 
 #[derive(Debug)]
+struct ExternalAlias {
+    args: Vec<String>,
+    /// Positions where each alias replaced its name in `args`.
+    alias_starts: Vec<usize>,
+}
+
+#[derive(Debug)]
 enum AliasExpansion {
     /// The subcommand is not a Cargo alias (or is a built-in command).
     None,
@@ -4793,7 +5027,7 @@ enum AliasExpansion {
     /// The subcommand is a Cargo alias expanding to a third-party external
     /// subcommand (not a built-in, cycle, or empty alias), carrying the
     /// expanded command line for direct plugin dispatch with `CARGO=<forge>`.
-    External(Vec<String>),
+    External(ExternalAlias),
     /// The subcommand is a Cargo alias that stays on plain Cargo (plain built-in,
     /// cycle, or empty). External plugin dispatch must not shadow it.
     Plain,
@@ -4801,7 +5035,7 @@ enum AliasExpansion {
 
 fn expand_alias_outcome_with(
     args: &[String],
-    mut lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>,
+    mut lookup: impl FnMut(&str) -> Option<Vec<String>>,
 ) -> AliasExpansion {
     let Some(mut head) = scan_raw_head(args) else {
         return AliasExpansion::None;
@@ -4812,17 +5046,21 @@ fn expand_alias_outcome_with(
     }
     let mut expanded = args.to_vec();
     let mut seen = HashSet::new();
-    let mut matched_any = false;
+    let mut alias_starts = Vec::new();
     // Aliases may name aliases; stop immediately on cycles and cap depth defensively.
     for _ in 0..16 {
         let name = expanded[head.subcommand_at].clone();
         if !seen.insert(name.clone()) {
-            return if matched_any { AliasExpansion::Plain } else { AliasExpansion::None };
+            return AliasExpansion::Plain;
         }
-        let Some(words) = lookup(&head, &name) else {
-            return if matched_any { AliasExpansion::External(expanded) } else { AliasExpansion::None };
+        let Some(words) = lookup(&name) else {
+            return if alias_starts.is_empty() {
+                AliasExpansion::None
+            } else {
+                AliasExpansion::External(ExternalAlias { args: expanded, alias_starts })
+            };
         };
-        matched_any = true;
+        alias_starts.push(head.subcommand_at);
         if words.is_empty() {
             return AliasExpansion::Plain;
         }
@@ -4839,11 +5077,14 @@ fn expand_alias_outcome_with(
             return AliasExpansion::Plain;
         }
     }
-    if matched_any { AliasExpansion::Plain } else { AliasExpansion::None }
+    AliasExpansion::Plain
 }
 
 #[cfg(test)]
-fn expand_alias_with(args: &[String], lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>) -> Option<CargoArgs> {
+fn expand_alias_with(
+    args: &[String],
+    lookup: impl FnMut(&str) -> Option<Vec<String>>,
+) -> Option<CargoArgs> {
     match expand_alias_outcome_with(args, lookup) {
         AliasExpansion::Build(parsed) => Some(*parsed),
         AliasExpansion::None | AliasExpansion::External(_) | AliasExpansion::Plain => None,
@@ -4868,21 +5109,18 @@ fn expand_alias_outcome(args: &[String]) -> AliasExpansion {
     if initial.config_args.overrides.is_empty() && !in_env && !cargo_config_mentions_from(&dir, &["alias", "include"]) {
         return AliasExpansion::None;
     }
-    let mut cached_dir = initial.config_args.directory.clone();
-    let Ok(mut tc) = find_toolchain_in(initial.toolchain.as_deref(), &dir) else {
+    // Cargo loads the alias table before expansion. Options introduced by
+    // an alias (in particular -C) cannot change where the next one is found.
+    let Ok(tc) = find_toolchain_in(initial.toolchain.as_deref(), &dir) else {
         return AliasExpansion::None;
     };
-    let Ok(mut place) = ConfigPlace::from_config(&initial.config_args) else {
+    let Ok(place) = ConfigPlace::from_config(&initial.config_args) else {
         return AliasExpansion::None;
     };
-    expand_alias_outcome_with(args, |head, name| {
-        if head.config_args.directory != cached_dir {
-            cached_dir = head.config_args.directory.clone();
-            let dir = invocation_dir_from(cached_dir.as_deref());
-            tc = find_toolchain_in(head.toolchain.as_deref(), &dir).ok()?;
-            place = ConfigPlace::from_config(&head.config_args).ok()?;
-        }
-        match query_config(&tc, &head.config_args, &place, &format!("alias.{name}")).ok()?? {
+    expand_alias_outcome_with(args, |name| {
+        let value =
+            query_config(&tc, &initial.config_args, &place, &format!("alias.{name}")).ok()??;
+        match value {
             Json::Str(s) => Some(s.split_whitespace().map(str::to_string).collect()),
             Json::Arr(items) => items
                 .into_iter()
@@ -8092,6 +8330,15 @@ fn run_cargo_traced(
 
     let rustc_id = compute_rustc_id(&tc);
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
+    // The same installation under another path (`stable`, `1.100.1`) shares
+    // the units of the store, once its files are known to be the same.
+    let contents = (!parsed.no_store && tc.is_direct_rustc() && tc.name().is_some())
+        .then(|| crate::toolchain_id::identify(&tc.rustc, &tc.version, tc.host()))
+        .flatten();
+    match &contents {
+        Some(record) => cmd.env("__FORGE_RUSTC_CONTENTS", record),
+        None => cmd.env_remove("__FORGE_RUSTC_CONTENTS"),
+    };
     if !tc.is_direct_rustc() {
         let mut vh = Hasher::derive_key("forge store v3 rustc version");
         vh.field(&tc.version);
@@ -8177,6 +8424,11 @@ fn run_cargo_traced(
     if strict {
         cmd.env("__FORGE_NO_LLVM_FALLBACK", "1");
     }
+    // Not in the configuration ids: it changes no output.
+    cmd.env_remove("__FORGE_LLVM_ASKED");
+    if parsed.llvm {
+        cmd.env("__FORGE_LLVM_ASKED", "1");
+    }
     // The store, the compiler and the plugin whose host code can go back
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
@@ -8211,7 +8463,7 @@ fn run_cargo_traced(
             // default, and always for tests and benches). The wrapper only
             // needs to know which it is: in a `panic = "abort"` build, the
             // units that still unwind are host code and stay on LLVM.
-            let var = format!("CARGO_PROFILE_{}_PANIC", parsed.profile.to_uppercase().replace('-', "_"));
+            let prefix = format!("CARGO_PROFILE_{}", parsed.profile.to_uppercase().replace('-', "_"));
             let mut dir = cwd.clone();
             if let Some(project) = &parsed.project {
                 dir = dir.join(project);
@@ -8222,7 +8474,7 @@ fn run_cargo_traced(
             let manifest = (!elsewhere).then(|| workspace_manifest(&dir, project.as_ref())).flatten();
             let profile = profile_settings(manifest.as_deref(), &parsed.profile);
             profile_rustflags = profile.rustflags.clone();
-            let configured = std::env::var(&var).ok();
+            let configured = std::env::var(format!("{prefix}_PANIC")).ok();
             let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
             let panic_abort = crate::wrapper::is_panic_abort(panic);
             let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
@@ -8268,8 +8520,8 @@ fn run_cargo_traced(
             }
             // The Forge backend has no LTO. Left on, the crate that links
             // would go to LLVM and find no bitcode in its dependencies.
-            let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
-            let configured_lto = std::env::var(format!("{prefix}_LTO")).ok();
+            let lto_var = format!("{prefix}_LTO");
+            let configured_lto = std::env::var(&lto_var).ok();
             let lto = configured_lto.as_deref().or(profile.lto);
             // The profile's LTO becomes Forge's whole-program mode
             // (`FORGE_LTO=1`): rustc itself is told nothing, and the
@@ -8301,16 +8553,6 @@ fn run_cargo_traced(
                     cmd.env_remove("FORGE_LTO");
                 }
                 None => {}
-            }
-            // `false` is cargo's default: no `-C lto` flag, the same
-            // command lines (and store keys) as a profile that does not
-            // mention LTO. Leave `lto = "off"` untouched unless the user
-            // explicitly overrode it via `FORGE_LTO=local`, `1`, or `auto`.
-            if lto_plan.force_cargo_lto_false {
-                cmd.env(format!("{prefix}_LTO"), "false");
-                if kind == Kind::Tests {
-                    cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
-                }
             }
             cmd.env_remove("__FORGE_EAGER_CRATES");
             let lto_mode = effective_env(&cmd, "FORGE_LTO");
@@ -8424,6 +8666,11 @@ fn run_cargo_traced(
                     Ok(args) => cargo_args = args,
                     Err(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
+            }
+            // Apply after build_std_args, which replaces the argument list.
+            lto_plan.apply_cargo_lto(&mut cmd, &mut cargo_args, parsed, &lto_var);
+            if lto_plan.force_cargo_lto_false && kind == Kind::Tests {
+                cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
             }
             let opt_level = std::env::var(format!("{prefix}_OPT_LEVEL")).ok();
             let optimized = opt_level.map(|v| v != "0").or(profile.optimized).unwrap_or(profile.release);
@@ -8697,8 +8944,10 @@ fn run_cargo_traced(
             cmd.env_remove("FORGE_EXPLAIN_MISSES");
             if explain_misses(parsed) {
                 cmd.env("__FORGE_EXPLAIN", "1");
+                cmd.env("__FORGE_EXPLAIN_RUSTC_VERSION", &hash::hex_of(tc.version.as_bytes())[..16]);
             } else {
                 cmd.env_remove("__FORGE_EXPLAIN");
+                cmd.env_remove("__FORGE_EXPLAIN_RUSTC_VERSION");
             }
         }
         Err(e) => emit_note(&mut replay_notes, parsed.quiet, &format!("cannot find my own path ({e}): building without the store or the Forge backend")),
@@ -8915,6 +9164,28 @@ fn run_cargo_traced(
             errors.push(error);
         }
     }
+    // Such a crash failed the build, and rustc said how: this says that the
+    // same command is worth running again. Or the wrapper ran rustc again
+    // without the session, and this is all that is said of the crash.
+    let mut crashed: Vec<&str> = Vec::new();
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let then = match f[0] {
+            crate::wrapper::RESTORED_CRASH => "the next build compiles it without that session",
+            crate::wrapper::RESTORED_KEPT => {
+                "that session could not be removed from this target directory, and the next build may crash on it again: check the directory's permissions"
+            }
+            crate::wrapper::RESTORED_RETRY => "rustc was run again without that session",
+            _ => continue,
+        };
+        if f.len() > 4
+            && !crashed.contains(&f[1])
+            && let Some(what) = restored_crash(f[1], f[4])
+        {
+            eprintln!("forge: note: {what}: {then}");
+            crashed.push(f[1]);
+        }
+    }
     // What `--host-macros` saw and did not act on (see `wrapper.rs`, "Host
     // code"), once per crate.
     if host_state.is_some() {
@@ -8956,7 +9227,7 @@ fn run_cargo_traced(
             refresh_plain_cargo_scan_cache(&profile_dir);
         }
     }
-    let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
+    let show_summary = show_build_summary(parsed);
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
         for line in log.lines() {
@@ -8965,10 +9236,7 @@ fn run_cargo_traced(
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
-    if !parsed.quiet
-        && !run
-        && let Some(s) = summarize(&log)
-    {
+    if show_summary && let Some(s) = summarize(&log) {
         eprintln!("{s}");
     }
     // Asked for: even with `--quiet` or `run`.
@@ -8982,23 +9250,16 @@ fn run_cargo_traced(
     {
         eprintln!("{packs}");
     }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = exdev_note(&log)
-    {
-        eprintln!("{note}");
-    }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = s3_note(&log)
-    {
-        eprintln!("{note}");
-    }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = memory_note(&log)
-    {
-        eprintln!("{note}");
+    if show_summary {
+        if let Some(note) = exdev_note(&log) {
+            eprintln!("{note}");
+        }
+        if let Some(note) = s3_note(&log) {
+            eprintln!("{note}");
+        }
+        for note in memory_notes(&log) {
+            eprintln!("{note}");
+        }
     }
     if let Some(ref ns) = noop_state
         && inject_json
@@ -10186,9 +10447,10 @@ fn download_release(home: &Path, download: &Download) -> Result<crate::self_upda
         return Err(none("FORGE_OFFLINE is set"));
     }
     let build = release::BuildInfo::current();
-    let tag = release::setup_release(&build, requested)
+    let request = release::setup_release(&build, requested)
         .map_err(|why| format!("{}\n  or download a release's backend:    forge setup --version vX.Y.Z", none(&why)))?;
     let repo = release::release_repo()?;
+    let tag = request.resolve(&repo)?;
     store::create_private_dir_all(home).map_err(|e| format!("setup failed: {}: {e}", home.display()))?;
     trusted_dir(home).map_err(|why| {
         let dir = home.display();
@@ -12042,6 +12304,63 @@ mod tests {
     }
 
     #[test]
+    fn custom_profile_lto_keeps_the_profile_name_intact() {
+        let manifest = toml_edit::Document::parse(r#"
+            [profile.foo]
+            inherits = "release"
+            [profile.release-lto]
+            inherits = "release"
+            lto = "thin"
+            codegen-units = 1
+            strip = true
+            panic = "abort"
+            [profile.my-release]
+            inherits = "release-lto"
+        "#).unwrap();
+        for (name, mode, panic) in [
+            ("foo", "auto", None),
+            ("release-lto", "1", Some("abort")),
+            ("my-release", "1", Some("abort")),
+        ] {
+            let profile = profile_settings(Some(&manifest), name);
+            assert!(profile.release);
+            assert_eq!(profile.panic, panic);
+            let plan = plan_forge_lto(profile.release, true, profile.lto, None);
+            assert_eq!(plan.forge_lto, Some(Some(mode)));
+            let var = format!("CARGO_PROFILE_{}_LTO", name.to_uppercase().replace('-', "_"));
+            let mut cmd = Command::new("cargo");
+            let parsed = parse(&format!("--offline run --profile {name} arg -- --flag"));
+            let mut args = parsed.cargo.clone();
+            plan.apply_cargo_lto(&mut cmd, &mut args, &parsed, &var);
+            if name == "foo" {
+                assert_eq!(effective_env(&cmd, &var).as_deref(), Some(OsStr::new("false")));
+                assert_eq!(args, parsed.cargo);
+            } else {
+                assert_eq!(effective_env(&cmd, &var), None);
+                let config = format!("--config=profile.'{name}'.lto=false");
+                assert_eq!(args, ["--offline", "run", &config, "--profile", name, "arg", "--", "--flag"]);
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_lto_override_avoids_ambiguous_environment_keys() {
+        for name in ["release-debug", "release_strip", "dev-codegen-units", "test-panic", "bench-lto", "prüfung-lto"] {
+            let var = format!("CARGO_PROFILE_{}_LTO", name.to_uppercase().replace('-', "_"));
+            for (mode, value) in [(None, "'off'"), (Some("local"), "false")] {
+                let mut cmd = Command::new("cargo");
+                cmd.env(&var, "off");
+                let parsed = parse(&format!("build --profile {name}"));
+                let mut args = parsed.cargo.clone();
+                let plan = plan_forge_lto(true, true, Some("off"), mode);
+                plan.apply_cargo_lto(&mut cmd, &mut args, &parsed, &var);
+                assert_eq!(effective_env(&cmd, &var), None);
+                assert_eq!(args, ["build", &format!("--config=profile.'{name}'.lto={value}"), "--profile", name]);
+            }
+        }
+    }
+
+    #[test]
     fn plan_forge_lto_handles_profile_lto_off_and_local_mode() {
         // Default release profile (no `lto` key): automatic whole-program mode.
         assert_eq!(
@@ -12138,6 +12457,12 @@ mod tests {
             fallback_warning("mac", &reason, false),
             "forge: warning: the proc-macro `mac`, compiled by the Forge backend, could not be loaded by rustc (can't find crate for `mac`, compiling `app`): \
              using LLVM for it and for the host libraries it links, and continuing the build"
+        );
+        let crash = format!("{}panicked at a.rs:1:2: boom", crate::wrapper::RESTORED_REASON);
+        assert_eq!(
+            fallback_warning("crc", &crash, false),
+            "forge: warning: rustc crashed on `crc` with an incremental session restored from the store (it panicked at a.rs:1:2: boom): \
+             using LLVM for that crate in this build only, and continuing"
         );
         assert!(fallback_warning("mac", &reason, true).ends_with("in an earlier build: `mac` and the host libraries it links are compiled with LLVM"));
     }
@@ -13244,12 +13569,43 @@ mod tests {
             ("ship", Some("abort"), Some("true"), true),
             ("dev", Some("unwind"), None, false),
             ("fast", Some("abort"), Some("off"), false),
-            ("bench", None, None, true),
-            ("test", None, None, false),
+            ("bench", Some("abort"), Some("true"), true),
+            ("test", Some("unwind"), None, false),
             ("unknown", None, None, false),
         ] {
             let profile = profile_settings(Some(&manifest), name);
             assert_eq!((profile.panic, profile.lto, profile.release), (panic, lto, release), "{name}");
+        }
+    }
+
+    #[test]
+    fn custom_profiles_follow_inheritance_to_the_builtin_root() {
+        let mut text = String::from(r#"
+            [profile.dev]
+            lto = "off"
+            [profile.release]
+            lto = "thin"
+            [profile.from-test]
+            inherits = "test"
+            [profile.from-bench]
+            inherits = "bench"
+            [profile.cycle]
+            inherits = "cycle"
+        "#);
+        let mut parent = "from-bench".to_owned();
+        for i in 0..10 {
+            text.push_str(&format!("[profile.step-{i}]\ninherits = '{parent}'\n"));
+            parent = format!("step-{i}");
+        }
+        let manifest = toml_edit::Document::parse(text).unwrap();
+        for (name, release, lto) in [
+            ("from-test", false, Some("off")),
+            ("from-bench", true, Some("thin")),
+            ("step-9", true, Some("thin")),
+            ("cycle", false, None),
+        ] {
+            let profile = profile_settings(Some(&manifest), name);
+            assert_eq!((profile.release, profile.lto), (release, lto), "{name}");
         }
     }
 
@@ -13755,33 +14111,66 @@ mod tests {
 
     #[test]
     fn memory_note_says_once_why_rustc_waited_and_how_to_turn_it_off() {
-        assert_eq!(memory_note(""), None);
-        assert_eq!(memory_note("hit\tfoo\t1024\t10\tcloned\nmemwait\tbad\tx\t1\tlow\nmemwait\tshort\t1\t2\n"), None);
+        assert!(memory_notes("").is_empty());
+        let invalid = "hit\tfoo\t1024\t10\tcloned\nmemwait\tbad\tx\t1\tlow\nmemwait\tshort\t1\t2\n";
+        assert!(memory_notes(invalid).is_empty());
         let log = "memwait\ta\t3221225472\t1500\tlow\nmiss\tb\t0\t5\tstored\nmemwait\tc\t2147483648\t2500\tlow\n";
         assert_eq!(
-            memory_note(log).as_deref(),
-            Some(
+            memory_notes(log),
+            [
                 "forge: note: memory ran low (2.0 GiB available), so fewer rustc ran at once: 2 waited 4.0 s for it in all. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
-            )
+            ]
         );
         // `FORGE_MAX_MEMORY=8G` reads back as 8 GiB.
         let budget = "memwait\td\t8589934592\t1300\tbudget\n";
         assert_eq!(
-            memory_note(budget).as_deref(),
-            Some(
+            memory_notes(budget),
+            [
                 "forge: note: 1 rustc waited 1.3 s in all to fit the scheduler's memory budget (8.0 GiB). FORGE_MAX_MEMORY sets it, FORGE_SCHEDULER_MEM=0 turns the limit off"
-            )
+            ]
         );
         // Both: the note names both limits.
         let log = format!("{log}{budget}");
         assert_eq!(
-            memory_note(&log).as_deref(),
-            Some(
+            memory_notes(&log),
+            [
                 "forge: note: memory ran low (2.0 GiB available) and the scheduler's memory budget (8.0 GiB) was full, so fewer rustc ran at once: 3 waited 5.3 s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off"
-            )
+            ]
         );
         // The store's summary does not count them.
         assert!(summarize(&log).is_some_and(|s| s.contains("1 compiled")), "{:?}", summarize(&log));
+    }
+
+    #[test]
+    fn heavy_waits_are_totaled_by_limit_and_excluded_from_memory_pressure() {
+        let heavy =
+            "memwait\ta\t5\t1100\theavy\nmemwait\tb\t1\t1000\theavy\nmemwait\tc\t5\t2300\theavy\n";
+        let notes = memory_notes(heavy);
+        assert_eq!(
+            notes,
+            [
+                "forge: note: 1 rustc waited 1.0 s in all because the scheduler limited heavy crates to 1 at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off",
+                "forge: note: 2 rustc waited 3.4 s in all because the scheduler limited heavy crates to 5 at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off",
+            ]
+        );
+        let budget = "memwait\td\t8589934592\t1300\tbudget\n";
+        let low = "memwait\te\t2147483648\t2500\tlow\n";
+        for pressure in [budget.to_owned(), format!("{low}{budget}")] {
+            let mixed = memory_notes(&format!("{heavy}{pressure}"));
+            assert_eq!(mixed[..1], memory_notes(&pressure));
+            assert_eq!(mixed[1..], notes);
+        }
+        assert!(
+            memory_notes("memwait\tf\t0\t1000\theavy\nmemwait\tg\t1\t1000\tunknown\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn build_summary_is_silent_for_quiet_and_run() {
+        assert!(show_build_summary(&parse("build")));
+        for command in ["build --quiet", "-q build", "run", "r"] {
+            assert!(!show_build_summary(&parse(command)), "{command}");
+        }
     }
 
     #[test]
@@ -13985,7 +14374,7 @@ mod tests {
             ("br", vec!["build", "--release"]),
         ]);
         let expand = |items: &[&str]| {
-            expand_alias_with(&argv(items), |_, name| {
+            expand_alias_with(&argv(items), |name| {
                 aliases.get(name).map(|words| argv(words))
             })
         };
@@ -14043,7 +14432,7 @@ mod tests {
 
         // 2-cycle stops after querying each alias once.
         let mut calls = 0;
-        let out = expand_alias_with(&argv(&["aa"]), |_, name| {
+        let out = expand_alias_with(&argv(&["aa"]), |name| {
             calls += 1;
             match name {
                 "aa" => Some(argv(&["bb"])),
@@ -14056,7 +14445,7 @@ mod tests {
 
         // Self-cycle stops after a single lookup.
         let mut calls = 0;
-        let out = expand_alias_with(&argv(&["looped"]), |_, name| {
+        let out = expand_alias_with(&argv(&["looped"]), |name| {
             calls += 1;
             (name == "looped").then(|| argv(&["looped"]))
         });
@@ -14066,7 +14455,7 @@ mod tests {
         // Empty alias must not promote the next user argument into a build command.
         for next in ["run", "build"] {
             let mut calls = 0;
-            let out = expand_alias_with(&argv(&["empty", next]), |_, name| {
+            let out = expand_alias_with(&argv(&["empty", next]), |name| {
                 calls += 1;
                 (name == "empty").then(Vec::new)
             });
@@ -14081,7 +14470,7 @@ mod tests {
 
         let a = argv(&["customprep", "run", "--check", "--llvm", "--", "--all-targets"]);
         assert_eq!(
-            direct_external_subcommand(&a),
+            direct_external_subcommand(&a, &[]),
             Some(DirectExternal {
                 subcommand: "customprep",
                 toolchain: None,
@@ -14089,12 +14478,15 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec![],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         let b = argv(&["+nightly-2026-11-13", "nextest", "run", "--no-capture"]);
         assert_eq!(
-            direct_external_subcommand(&b),
+            direct_external_subcommand(&b, &[]),
             Some(DirectExternal {
                 subcommand: "nextest",
                 toolchain: Some("nightly-2026-11-13"),
@@ -14102,12 +14494,15 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec![],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         let c = argv(&["-q", "expand", "--lib"]);
         assert_eq!(
-            direct_external_subcommand(&c),
+            direct_external_subcommand(&c, &[]),
             Some(DirectExternal {
                 subcommand: "expand",
                 toolchain: None,
@@ -14115,12 +14510,15 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec!["-q"],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         let d = argv(&["--no-llvm-fallback", "--no-host-macros", "--explain-misses", "ndk", "-t", "arm64-v8a", "build"]);
         assert_eq!(
-            direct_external_subcommand(&d),
+            direct_external_subcommand(&d, &[]),
             Some(DirectExternal {
                 subcommand: "ndk",
                 toolchain: None,
@@ -14128,22 +14526,110 @@ mod tests {
                 no_llvm_fallback: true,
                 host_macros: Some(false),
                 explain_misses: true,
+                globals: vec![],
+                alias_globals: vec![],
+                directory: None,
             })
         );
 
         // Cargo built-ins (both compiling and plain) are never treated as third-party subcommands.
         for builtin in ["build", "check", "test", "clippy", "clean", "metadata", "tree", "add", "rm", "remove", "help"] {
-            assert_eq!(direct_external_subcommand(&argv(&[builtin])), None, "{builtin}");
+            assert_eq!(direct_external_subcommand(&argv(&[builtin]), &[]), None, "{builtin}");
         }
-        // Global Cargo flags before the subcommand stay on Cargo's own parser.
+        // Cargo's global options are kept for Cargo to check; `-C` also moves the subcommand.
+        for (prefixed, globals, directory) in [
+            (
+                &["--offline", "nextest", "run"][..],
+                &["--offline"][..],
+                None,
+            ),
+            (
+                &["--locked", "-vv", "nextest", "run"],
+                &["--locked", "-vv"],
+                None,
+            ),
+            (
+                &["--config", "foo=1", "nextest", "run"],
+                &["--config", "foo=1"],
+                None,
+            ),
+            (
+                &["--config=foo=1", "--color", "never", "nextest", "run"],
+                &["--config=foo=1", "--color", "never"],
+                None,
+            ),
+            (
+                &["-Zunstable-options", "-C", "sub", "nextest", "run"],
+                &["-Zunstable-options", "-C", "sub"],
+                Some("sub"),
+            ),
+            (
+                &["-Z", "unstable-options", "-Csub", "nextest", "run"],
+                &["-Z", "unstable-options", "-Csub"],
+                Some("sub"),
+            ),
+            (
+                &["--no-llvm-fallback", "--frozen", "nextest", "run"],
+                &["--frozen"],
+                None,
+            ),
+        ] {
+            let args = argv(prefixed);
+            let ext = direct_external_subcommand(&args, &[]).unwrap_or_else(|| panic!("{prefixed:?}"));
+            assert_eq!(
+                (ext.subcommand, ext.args),
+                ("nextest", &args[args.len() - 2..]),
+                "{prefixed:?}"
+            );
+            assert_eq!(
+                (&ext.globals[..], ext.directory),
+                (globals, directory),
+                "{prefixed:?}"
+            );
+        }
+        // Anything else before the subcommand stays on Cargo's own parser.
         for prefixed in [
-            &["--config", "foo=bar", "nextest", "run"][..],
-            &["-C", "sub", "nextest", "run"],
-            &["--offline", "nextest", "run"],
-            &["--llvm", "nextest", "run"],
+            &["--llvm", "nextest", "run"][..],
+            &["--list", "nextest"],
+            &["--bogus", "nextest"],
+            &["--config"],
             &["+", "nextest"],
         ] {
-            assert_eq!(direct_external_subcommand(&argv(prefixed)), None, "{prefixed:?}");
+            assert_eq!(direct_external_subcommand(&argv(prefixed), &[]), None, "{prefixed:?}");
+        }
+    }
+
+    #[test]
+    fn external_subcommand_keeps_alias_globals_separate() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for flag in ["-q", "--offline"] {
+            let args = argv(&["--no-llvm-fallback", flag, "outer"]);
+            let AliasExpansion::External(expanded) = expand_alias_outcome_with(&args, |name| match name {
+                "outer" => Some(argv(&[flag, "middle"])),
+                "middle" => Some(argv(&["inner"])),
+                "inner" => Some(argv(&["--host-macros", flag, "probe"])),
+                _ => None,
+            }) else {
+                panic!("expected an alias to probe");
+            };
+            let ext = direct_external_subcommand(&expanded.args, &expanded.alias_starts).unwrap();
+            assert_eq!(ext.globals, [flag]);
+            assert_eq!(ext.alias_globals, [vec![flag], vec![], vec![flag]]);
+            // Without aliases all flags must still reach a single Cargo parser.
+            let ext = direct_external_subcommand(&expanded.args, &[]).unwrap();
+            assert_eq!(ext.globals, [flag, flag, flag]);
+            assert!(ext.alias_globals.is_empty());
+        }
+    }
+
+    #[test]
+    fn external_subcommand_leaves_unstable_help_to_cargo() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for help in [&["-Zhelp"][..], &["-Z", "help"], &["-Z=help"]] {
+            let args = argv(&[help, &["probe"]].concat());
+            assert_eq!(direct_external_subcommand(&args, &[]), None, "{help:?}");
+            let args = argv(&[&["probe"][..], help].concat());
+            assert_eq!(direct_external_subcommand(&args, &[]).unwrap().args, args);
         }
     }
 
@@ -14212,7 +14698,7 @@ mod tests {
             ("loop_b", vec!["loop_a"]),
         ]);
         let eval = |items: &[&str]| {
-            expand_alias_outcome_with(&argv(items), |_, name| {
+            expand_alias_outcome_with(&argv(items), |name| {
                 aliases.get(name).map(|words| argv(words))
             })
         };
@@ -14223,7 +14709,7 @@ mod tests {
         assert!(matches!(
             eval(&["android", "--release"]),
             AliasExpansion::External(ref expanded)
-                if expanded == &argv(&["ndk", "-t", "arm64-v8a", "build", "--release"])
+                if expanded.args == argv(&["ndk", "-t", "arm64-v8a", "build", "--release"])
         ));
         assert!(matches!(eval(&["customprep", "run"]), AliasExpansion::None));
     }

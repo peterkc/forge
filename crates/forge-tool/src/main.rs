@@ -9,6 +9,7 @@
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
 //! forge store status | gc | verify | explain | path | config | s3 check  # the shared build store
+//! forge cache doctor                 # local incremental sessions and shared store disk usage
 //! forge worktree seed [FROM]         # reuse another worktree's target dir
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
@@ -41,6 +42,8 @@
 //! output is stdout.
 
 mod audit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cache_disk;
 mod child;
 #[cfg(windows)]
 mod child_job;
@@ -76,6 +79,7 @@ mod sshsig;
 mod store;
 mod test_runner;
 mod timings;
+mod toolchain_id;
 #[cfg(unix)]
 mod trust;
 mod watch;
@@ -150,6 +154,7 @@ fn usage_text() -> &'static str {
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge store config set --max-size N[K|M|G] | unset --max-size   collect the store after builds\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
+         \x20 forge cache doctor [OPTIONS]       local incremental usage and optional disk budgets (Linux/macOS)\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target (Unix)\n\
          \x20 forge dist [--targets LIST] [--out-dir DIR] [--format auto|tar.gz|zip|none] [--dry-run] [--json]\n\
          \x20                                    build the package for each target (macos-arm64, linux-x64,\n\
@@ -1082,6 +1087,13 @@ fn main() -> ExitCode {
         // but not after `--`, which hands the rest to Cargo.
         Some("bench") if tc_name.is_none() && argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
         Some("store") => return child_exit_code(front::store_cmd(&rest[1..])),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some("cache") if rest.get(1).is_some_and(|s| s == "doctor") => return child_exit_code(cache_disk::cmd(&rest[1..])),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Some("cache") if rest.get(1).is_some_and(|s| s == "doctor") => {
+            eprintln!("forge: `forge cache doctor` is only available on Linux and macOS");
+            return ExitCode::FAILURE;
+        }
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&rest[1..])),
         // Not cargo's either: cargo would only say it has no such command.

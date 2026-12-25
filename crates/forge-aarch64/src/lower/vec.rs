@@ -72,6 +72,13 @@ struct LongArg {
     unread: SmallVec<[Value; 3]>,
 }
 
+struct NeonLaneSplat {
+    src: Value,
+    lane: u8,
+    defs: SmallVec<[Inst; 2]>,
+    unread: Option<Value>,
+}
+
 fn fcc_swap(cc: FloatCC) -> FloatCC {
     match cc {
         FloatCC::Lt => FloatCC::Gt,
@@ -696,6 +703,94 @@ impl<'a> Lower<'a> {
         None
     }
 
+    /// Match the loop vectorizer's deinterleave plus zero-extension
+    /// shuffles as one widening pairwise sum. The address and width of
+    /// the original vector load are unchanged.
+    fn shuffled_pairwise_ext(&mut self, add: Inst, a: Value, b: Value, shape: VecShape, rd: Reg) -> bool {
+        if shape != VecShape::I16x8 || self.f.resolve(a) == self.f.resolve(b) {
+            return false;
+        }
+        // Source operand for each output byte, or None for a proven zero.
+        let find = |value, user, odd: usize| {
+            let d = self.fusable(value, user)?;
+            let InstData::Shuffle { args, idx } = *self.f.inst(d) else { return None };
+            let mut inner = None;
+            let mut src = None;
+            for (j, byte) in idx.into_iter().enumerate() {
+                let v = args[usize::from(byte / 16)];
+                let k = byte % 16;
+                let value = if self.vconst_bits(v) == Some(0) {
+                    None
+                } else if let Some(di) = self.fusable(v, d)
+                    && let InstData::Shuffle { args: ia, idx: ii } = *self.f.inst(di)
+                {
+                    if inner.is_some_and(|other| other != di) { return None; }
+                    inner = Some(di);
+                    let byte = ii[usize::from(k)];
+                    let iv = ia[usize::from(byte / 16)];
+                    (self.vconst_bits(iv) != Some(0)).then_some((self.f.resolve(iv), byte % 16))
+                } else {
+                    Some((self.f.resolve(v), k))
+                };
+                if j % 2 == 1 {
+                    if value.is_some() { return None; }
+                } else {
+                    let (v, k) = value?;
+                    if usize::from(k) != j + odd || src.is_some_and(|other| other != v) {
+                        return None;
+                    }
+                    src = Some(v);
+                }
+            }
+            Some((d, inner, src?))
+        };
+        let halves = |x, ux, y, uy| {
+            [0, 1].into_iter().find_map(|odd| {
+                let l = find(x, ux, odd)?;
+                let r = find(y, uy, 1 - odd)?;
+                (l.2 == r.2 && l.0 != r.0 && (l.1.is_none() || l.1 != r.1)).then_some((l, r))
+            })
+        };
+        // Associative wrapping add: a serial sum can put the previous
+        // row's accumulator inside this row's two widened halves.
+        let Some(((left, right), accumulate)) = halves(a, add, b, add).map(|lr| (lr, None)).or_else(|| {
+            [(a, b), (b, a)].into_iter().find_map(|(partial, y)| {
+                let d = self.fusable(partial, add)?;
+                let InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I16x8, args: [u, v] } = *self.f.inst(d) else { return None };
+                [(u, v), (v, u)].into_iter().find_map(|(x, acc)| halves(x, d, y, add).map(|lr| (lr, Some((d, acc)))))
+            })
+        }) else { return false };
+        let src = left.2;
+        if let Some((d, _)) = accumulate {
+            self.fuse(d);
+        }
+        // Remove every input edge of the matched instructions, then
+        // introduce the single original vector read.
+        for (d, di, _) in [left, right] {
+            let InstData::Shuffle { args, .. } = *self.f.inst(d) else { unreachable!() };
+            self.fuse(d);
+            for v in args {
+                if self.f.value_inst(self.f.resolve(v)) != di || di.is_none() {
+                    self.consume(v);
+                }
+            }
+            if let Some(di) = di {
+                let InstData::Shuffle { args, .. } = *self.f.inst(di) else { unreachable!() };
+                self.fuse(di);
+                for v in args { self.consume(v); }
+            }
+        }
+        self.c.uses[src.index()] += 1;
+        let rn = self.reg(src);
+        if let Some((_, acc)) = accumulate {
+            let acc = self.reg(acc);
+            self.emit(MInst::VecAccum { op: VecAccOp::Uadalp, size: 0, hi: false, rd, acc, rn, rm: rn });
+        } else {
+            self.emit(MInst::VecRR { op: VecOp2::Uaddlp, size: 0, rd, rn });
+        }
+        true
+    }
+
     /// Fuses what [`Lower::pairwise_ext`] matched: of their operands only
     /// `t` is read, once.
     fn fuse_pairwise(&mut self, fused: &[Inst], t: Value) {
@@ -901,6 +996,9 @@ impl<'a> Lower<'a> {
     /// when the pairs are themselves pairs of bytes), or multiplied onto an
     /// accumulator (`umlal`). The signed forms likewise.
     fn lower_long_add(&mut self, inst: Inst, shape: VecShape, a: Value, b: Value, rd: Reg) -> bool {
+        if self.shuffled_pairwise_ext(inst, a, b, shape, rd) {
+            return true;
+        }
         let size = esize(shape);
         for (acc, p) in [(a, b), (b, a)] {
             let Some(d) = self.fusable(p, inst) else { continue };
@@ -1842,9 +1940,251 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------- shuffles
 
+    /// Fold a per-lane rounding bias, right shift and truncation. Adding
+    /// the bias may wrap, but the removed carry is above the narrow lane
+    /// after any shift encodable by RSHRN (at most the narrow lane size).
+    fn lower_rounding_narrow(&mut self, inst: Inst, args: [Value; 2], idx: [u8; 16], rd: Reg) -> bool {
+        for (src, zero) in [(0, 1), (1, 0)] {
+            if self.vconst_bits(args[zero]) != Some(0) || !idx[8..].iter().all(|&b| usize::from(b / 16) == zero) {
+                continue;
+            }
+            let Some(shift) = self.fusable(args[src], inst) else { continue };
+            let InstData::VBinary { op: BinaryOp::Ushr, shape, args: [biased, count] } = *self.f.inst(shift) else { continue };
+            let size = match shape {
+                VecShape::I16x8 => 0,
+                VecShape::I32x4 => 1,
+                VecShape::I64x2 => 2,
+                _ => continue,
+            };
+            let narrow_bytes = 1 << size;
+            if !idx[..8].iter().enumerate().all(|(j, &b)| usize::from(b) == 16 * src + 2 * (j / narrow_bytes) * narrow_bytes + j % narrow_bytes) {
+                continue;
+            }
+            let Some(amt) = self.packed_shift_amount(count, shape).filter(|&n| usize::from(n) <= 8 * narrow_bytes) else { continue };
+            let Some(add) = self.fusable(biased, shift) else { continue };
+            let InstData::VBinary { op: BinaryOp::Iadd, shape: s, args: [x, y] } = *self.f.inst(add) else { continue };
+            if s != shape {
+                continue;
+            }
+            let bias = Some(splat_bits(shape.lane_bits(), 1 << (amt - 1)));
+            let (input, k) = if self.vconst_bits(y) == bias {
+                (x, y)
+            } else if self.vconst_bits(x) == bias {
+                (y, x)
+            } else {
+                continue;
+            };
+            self.fuse(shift);
+            self.fuse(add);
+            self.consume(args[zero]);
+            self.consume(k);
+            self.consume(count);
+            let rn = self.reg(input);
+            self.emit(MInst::VecShiftImm { op: VecShiftOp::Rshrn, size, rd, rn, amt });
+            return true;
+        }
+        false
+    }
+
+    /// An 8-byte splat used to carry the extracted high half of a vector.
+    fn neon_high_half(&self, user: Inst, v: Value) -> Option<(Value, SmallVec<[Inst; 2]>)> {
+        let d = self.fusable(v, user)?;
+        match *self.f.inst(d) {
+            InstData::Splat { shape: VecShape::F64x2, arg }
+                if let Some(e) = self.fusable(arg, d)
+                    && let InstData::ExtractLane { shape: VecShape::F64x2 | VecShape::I64x2, lane: 1, arg: src } = *self.f.inst(e) =>
+            {
+                Some((src, SmallVec::from_slice(&[d, e])))
+            }
+            _ => None,
+        }
+    }
+
+    /// Constant lane replicated by an extract/splat or a single-source shuffle.
+    fn neon_lane_splat(&self, user: Inst, v: Value, shape: VecShape) -> Option<NeonLaneSplat> {
+        let d = self.fusable(v, user)?;
+        match *self.f.inst(d) {
+            InstData::Splat { shape: s, arg } if s == shape => {
+                let e = self.fusable(arg, d)?;
+                let InstData::ExtractLane { shape: t, lane, arg: src } = *self.f.inst(e) else { return None };
+                (t == shape).then(|| NeonLaneSplat { src, lane, defs: SmallVec::from_slice(&[d, e]), unread: None })
+            }
+            InstData::Shuffle { args, idx } => {
+                let es = (shape.lane_bits() / 8) as u8;
+                let k = idx[0];
+                let lane = (k % 16) / es;
+                let side = usize::from(k >= 16);
+                (k < 32 && k.is_multiple_of(es) && idx.iter().enumerate().all(|(i, &b)| b == k + i as u8 % es))
+                    .then(|| NeonLaneSplat { src: args[side], lane, defs: SmallVec::from_slice(&[d]), unread: Some(args[1 - side]) })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn try_neon_raw_fold(&mut self, inst: Inst, spec: &str, args: &[Value]) -> bool {
+        if let ("0e617800_Dn_v128v128", &[a]) = (spec, args)
+            && let Some((src, defs)) = self.neon_high_half(inst, a)
+        {
+            for d in defs { self.fuse(d); }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(src);
+            self.emit(MInst::Neon { enc: 0x4E61_7800, rd, rn, rm: None, acc: None });
+            return true;
+        }
+
+        let shape = match spec {
+            "4e20cc00_Dnmt_v128v128v128v128" => VecShape::F32x4,
+            "4e60cc00_Dnmt_v128v128v128v128" => VecShape::F64x2,
+            _ => return false,
+        };
+        let &[mut a, b, acc] = args else { return false };
+        // FMLS negates the first multiplicand, as does stdarch's vfmsq.
+        // This only rewrites an existing fused operation.
+        let neg = self.fusable(a, inst).and_then(|d| match *self.f.inst(d) {
+            InstData::VUnary { op: UnaryOp::Fneg, shape: s, arg } if s == shape => Some((d, arg)),
+            _ => None,
+        });
+        if let Some((_, arg)) = neg { a = arg; }
+        let Some(NeonLaneSplat { src, lane, defs, unread }) = self.neon_lane_splat(inst, b, shape) else { return false };
+        if let Some((d, _)) = neg { self.fuse(d); }
+        for d in defs { self.fuse(d); }
+        if let Some(v) = unread { self.consume(v); }
+        let rd = self.vreg(self.f.first_result(inst));
+        let rn = self.reg(a);
+        let rm = self.reg(src);
+        let acc = self.reg(acc);
+        let enc = 0x4F80_1000 | (u32::from(neg.is_some()) << 14) | if shape == VecShape::F64x2 {
+            (1 << 22) | (u32::from(lane) << 11)
+        } else {
+            (u32::from(lane & 1) << 21) | (u32::from(lane >> 1) << 11)
+        };
+        self.emit(MInst::Neon { enc, rd, rn, rm: Some(rm), acc: Some(acc) });
+        true
+    }
+
+    /// A generated raw instruction (not inline assembly) with one user,
+    /// in the same effect interval. This lets a saturating narrow retain its
+    /// cumulative saturation flag without moving past an FP status observer.
+    fn neon_raw_def(&self, v: Value, inst: Inst) -> Option<(Inst, u32, &str, &[Value])> {
+        let v = self.f.resolve(v);
+        let d = self.f.value_inst(v)?;
+        if self.c.uses[v.index()] != 1
+            || self.c.fused[d.index()]
+            || self.c.inst_block[d.index()] != self.c.inst_block[inst.index()]
+            || self.c.inst_color[d.index()] != self.c.inst_color[inst.index()]
+        {
+            return None;
+        }
+        let InstData::Call { callee, args } = *self.f.inst(d) else { return None };
+        if forge_codegen::legalize::func_id_libcall(callee).is_some() { return None; }
+        let spec = self.decls.func(callee).name.strip_prefix("__forge_a64_raw_")?;
+        let (word, desc) = spec.split_once('_')?;
+        Some((d, u32::from_str_radix(word, 16).ok()?, desc, self.f.list(args)))
+    }
+
+    /// Expose a vector underneath the frontend's 64-bit vector ABI adapter.
+    /// This result is only suitable for consumers of the low 64 bits.
+    fn neon_unwrap_low(&self, user: Inst, v: Value) -> (Value, SmallVec<[Inst; 2]>) {
+        if let Some(d) = self.fusable(v, user)
+            && let InstData::Splat { shape: VecShape::F64x2, arg } = *self.f.inst(d)
+            && self.scalar_const_bits(arg).is_none()
+        {
+            if let Some(e) = self.fusable(arg, d)
+                && let InstData::ExtractLane { shape: VecShape::F64x2, lane: 0, arg: src } = *self.f.inst(e)
+            {
+                return (src, SmallVec::from_slice(&[d, e]));
+            }
+            return (arg, SmallVec::from_slice(&[d]));
+        }
+        (v, SmallVec::new())
+    }
+
+    fn try_neon_long_absdiff(&mut self, inst: Inst, a: Value, b: Value, idx: &[u8; 16], res: Value) -> bool {
+        for (data, zero, base) in [(a, b, 0u8), (b, a, 16)] {
+            if self.vconst_bits(zero) != Some(0) { continue; }
+            for lg in 0..=2 {
+                let es = 1u8 << lg;
+                if !(0..16u8).all(|i| {
+                    if i % (2 * es) < es {
+                        idx[i as usize] == base + (i / (2 * es)) * es + (i % es)
+                    } else {
+                        (idx[i as usize] < 16) == (base == 16)
+                    }
+                }) {
+                    continue;
+                }
+                let (src, peel) = self.neon_unwrap_low(inst, data);
+                let user = peel.last().copied().unwrap_or(inst);
+                let Some((d, word, "Dnm_v128v128v128", &[x, y])) = self.neon_raw_def(src, user) else { continue; };
+                if word != (0x2E20_7400 | (lg << 22)) { continue; }
+                let Some((x, xd)) = self.neon_high_half(d, x) else { continue; };
+                let Some((y, yd)) = self.neon_high_half(d, y) else { continue; };
+                if xd.iter().any(|d| yd.contains(d)) { continue; }
+                for q in peel.into_iter().chain([d]).chain(xd).chain(yd) { self.fuse(q); }
+                self.consume(zero);
+                let rd = self.vreg(res);
+                let rn = self.reg(x);
+                let rm = self.reg(y);
+                self.emit(MInst::Neon { enc: 0x6E20_7000 | (lg << 22), rd, rn, rm: Some(rm), acc: None });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_neon_narrow_high(&mut self, inst: Inst, a: Value, b: Value, idx: &[u8; 16], res: Value) -> bool {
+        let (lo, hi) = if idx.iter().copied().eq((0..8).chain(16..24)) { (a, b) }
+        else if idx.iter().copied().eq((16..24).chain(0..8)) { (b, a) }
+        else { return false; };
+        if self.f.resolve(lo) == self.f.resolve(hi) { return false; }
+        let (src, peel) = self.neon_unwrap_low(inst, hi);
+        let user = peel.last().copied().unwrap_or(inst);
+        let existing = self.neon_raw_def(src, user).and_then(|(d, word, desc, args)| {
+            let &[wide] = args else { return None; };
+            let narrow = word & !(3 << 22);
+            (desc == "Dn_v128v128"
+                && matches!(narrow, 0x0E21_2800 | 0x0E21_4800 | 0x2E21_4800 | 0x2E21_2800)
+                && (word >> 22) & 3 != 3
+                && self.c.inst_color[d.index()] == self.c.inst_color[inst.index()])
+                .then_some((d, word, wide, None))
+        });
+        let shuffle = || {
+            let d = self.fusable(src, user)?;
+            let InstData::Shuffle { args: [x, y], idx } = *self.f.inst(d) else { return None; };
+            for lg in 0..=2 {
+                let es = 1u8 << lg;
+                for (wide, other, base) in [(x, y, 0u8), (y, x, 16)] {
+                    if (0..8u8).all(|i| {
+                        let k = base + (i / es) * 2 * es + i % es;
+                        idx[i as usize] == k || (self.f.resolve(x) == self.f.resolve(y) && idx[i as usize] == (k ^ 16))
+                    }) {
+                        return Some((d, 0x0E21_2800 | (lg << 22), wide, Some(other)));
+                    }
+                }
+            }
+            None
+        };
+        let Some((d, word, wide, other)) = existing.or_else(shuffle) else { return false; };
+        for p in peel.into_iter().chain([d]) { self.fuse(p); }
+        if let Some(v) = other { self.consume(v); }
+        let rd = self.vreg(res);
+        let rn = self.reg(wide);
+        let (lo, defs) = self.neon_unwrap_low(inst, lo);
+        for d in defs { self.fuse(d); }
+        let acc = self.reg(lo);
+        self.emit(MInst::Neon { enc: word | (1 << 30), rd, rn, rm: None, acc: Some(acc) });
+        true
+    }
+
     fn lower_shuffle(&mut self, inst: Inst, a: Value, b: Value, idx: [u8; 16], res: Value) {
+        if self.try_neon_narrow_high(inst, a, b, &idx, res) || self.try_neon_long_absdiff(inst, a, b, &idx, res) {
+            return;
+        }
         let rd = self.vreg(res);
         let (a, b) = (self.f.resolve(a), self.f.resolve(b));
+        if self.lower_rounding_narrow(inst, [a, b], idx, rd) {
+            return;
+        }
         let mut idx = idx;
         if a == b {
             for i in idx.iter_mut() {

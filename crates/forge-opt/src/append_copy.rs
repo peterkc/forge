@@ -817,6 +817,8 @@ fn expand_append(f: &mut Function, p: &Append) {
         f.pgo_block_counts.resize(old_blocks, crate::pgo::PGO_COUNT_UNKNOWN);
         let count = f.pgo_block_counts[pre.index()];
         f.pgo_block_counts.resize(f.blocks.len(), count);
+        let trust = f.blocks[pre.index()].pgo_trust;
+        f.blocks[old_blocks..].iter_mut().for_each(|b| b.pgo_trust = trust);
     }
 }
 

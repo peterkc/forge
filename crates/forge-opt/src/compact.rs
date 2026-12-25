@@ -521,14 +521,14 @@ block2:
         let layout_idx = crate::pass_index("layout");
         let clean = crate::run_pass_indices_with_clean([compact_idx, layout_idx, compact_idx], f, &cx, 0);
         assert!(is_canonical(f));
-        assert_ne!(clean & (1u64 << compact_idx), 0, "compact must stay clean after rebuild + layout");
+        assert_ne!(clean & (1 << compact_idx), 0, "compact must stay clean after rebuild + layout");
 
         // Passing `clean` into the next pipeline skips `compact` when only
         // compact_preserving passes run.
         let insts_ptr = f.insts.as_ptr();
         let clean2 = crate::run_pass_indices_with_clean([layout_idx, compact_idx], f, &cx, clean);
         assert_eq!(f.insts.as_ptr(), insts_ptr);
-        assert_ne!(clean2 & (1u64 << compact_idx), 0);
+        assert_ne!(clean2 & (1 << compact_idx), 0);
 
         // A non-compact-preserving change must clear compact from `out_clean`.
         let mut m2 = parse_module(r#"
@@ -543,7 +543,7 @@ block0(v0: i64):
         let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O1, attrs: None };
         let ic_idx = crate::pass_index("instcombine");
         let clean_after_ic = crate::run_pass_indices_with_clean([compact_idx, ic_idx], g, &cx2, 0);
-        assert_eq!(clean_after_ic & (1u64 << compact_idx), 0, "instcombine change must invalidate compact");
+        assert_eq!(clean_after_ic & (1 << compact_idx), 0, "instcombine change must invalidate compact");
     }
 
     #[test]

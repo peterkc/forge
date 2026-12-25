@@ -744,7 +744,7 @@ impl FunctionCache {
         fid: FuncId,
         f: &Function,
         decls: &ModuleDecls,
-        state: u64,
+        state: u128,
         facts: Option<CalleeFacts<'_>>,
     ) -> Option<BodyKey> {
         if f.insts.len() < self.min_insts || f.pgo_entry_count.is_some() || !f.pgo_block_counts.is_empty() {
@@ -1820,7 +1820,7 @@ mod tests {
         let dir = scratch("reachable");
         let path = dir.join("unit.bodies");
         let (base, fid) = reach_module(0, 0, false);
-        let key = |m: &Module, state: u64, facts: Option<CalleeFacts<'_>>| {
+        let key = |m: &Module, state: u128, facts: Option<CalleeFacts<'_>>| {
             with_body_cache(Some(path.clone()), || {
                 let c = FunctionCache::open(m, "bodies", || 3u8).unwrap();
                 c.key_with_state(fid, m.body(fid).unwrap(), &m.decls, state, facts).unwrap().digest()

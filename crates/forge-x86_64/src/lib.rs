@@ -77,6 +77,7 @@ pub mod regs;
 mod upper;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, FramePointers, RegEnv, TargetIsa, TlsOptions, Triple};
+use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
 /// The x86-64 ISA.
@@ -94,6 +95,9 @@ pub struct X64Isa {
     darwin: bool,
     tls: TlsOptions,
     frame_pointers: FramePointers,
+    /// See [`X64Isa::with_rbp_gpr`].
+    rbp_gpr: bool,
+    ra_options: RaOptions,
 }
 
 #[derive(Default)]
@@ -111,6 +115,14 @@ struct Scratch {
 /// implies `avx512f`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct X86Features {
+    /// BMI1 scalar bit manipulation (ANDN, BLSI, BLSR, TZCNT).
+    pub bmi1: bool,
+    /// BMI2 scalar shifts and zero-high-bits.
+    pub bmi2: bool,
+    /// Leading-zero count.
+    pub lzcnt: bool,
+    /// Population count (also part of Forge's x86-64-v2 baseline).
+    pub popcnt: bool,
     /// AVX, or a feature that implies it.
     pub avx: bool,
     /// AVX2, or a feature that implies it.
@@ -149,6 +161,10 @@ impl X86Features {
         let mut f = X86Features::default();
         for name in names {
             match name {
+                "bmi1" => f.bmi1 = true,
+                "bmi2" => f.bmi2 = true,
+                "lzcnt" => f.lzcnt = true,
+                "popcnt" => f.popcnt = true,
                 "avx" => f.avx = true,
                 "avx2" => f.avx2 = true,
                 "avxvnni" => f.avxvnni = true,
@@ -244,6 +260,8 @@ impl X64Isa {
             darwin,
             tls: TlsOptions::default(),
             frame_pointers: FramePointers::default(),
+            rbp_gpr: false,
+            ra_options: RaOptions::default(),
         }
     }
 
@@ -275,6 +293,21 @@ impl X64Isa {
         self
     }
 
+    /// Where frame pointers may be omitted, every function that calls gets
+    /// rbp as a sixth callee-saved register (as LLVM does), not only those
+    /// with a call in a loop and few stack accesses. Off by default:
+    /// `[rsp + disp32]` encodings make the code larger.
+    pub fn with_rbp_gpr(mut self, on: bool) -> Self {
+        self.rbp_gpr = on;
+        self
+    }
+
+    /// The register allocator's opt-in choices.
+    pub fn with_ra_options(mut self, options: RaOptions) -> Self {
+        self.ra_options = options;
+        self
+    }
+
     fn elf(&self) -> bool {
         self.triple.format == forge_codegen::BinaryFormat::Elf
     }
@@ -289,7 +322,8 @@ impl TargetIsa for X64Isa {
     }
     fn cache_features(&self) -> Option<u64> {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
-        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 } else { 0 })
+        let ra = self.ra_options.cache_bits() << 24;
+        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 | u64::from(self.rbp_gpr) << 18 | ra } else { ra })
     }
     fn compile_function(
         &self,
@@ -348,6 +382,7 @@ impl TargetIsa for X64Isa {
         let rebased = (!ctx.fast).then(|| rebase::rebase(func)).flatten();
         let func = rebased.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
@@ -426,7 +461,7 @@ impl TargetIsa for X64Isa {
                 && !win64
                 && !s.lower.opt_size
                 && self.frame_pointers == FramePointers::MayOmit
-                && !s.lower.loop_parent.is_empty()
+                && (self.rbp_gpr || !s.lower.loop_parent.is_empty())
                 && s.lower.canary_slot.is_none()
                 && !s.lower.asm_stack
                 && s.emit.eh.is_none()
@@ -435,11 +470,11 @@ impl TargetIsa for X64Isa {
                 && {
                     let slot_accesses = s.lower.insts.iter().filter(|mi| emit::slot_of(mi).is_some()).count();
                     let max_accesses = if outgoing_bound.saturating_add(slot_bound) <= 128 { 16 } else { 8 };
-                    slot_accesses <= max_accesses
+                    self.rbp_gpr || slot_accesses <= max_accesses
                 };
             let allow_rbp = rbp_ok
                 && s.lower.has_calls
-                && s.lower.mblocks.iter().any(|mb| {
+                && (self.rbp_gpr || s.lower.mblocks.iter().any(|mb| {
                     !mb.cold
                         && mb.ir_block != u32::MAX
                         && s.lower.loop_of.get(mb.ir_block as usize).copied().unwrap_or(u32::MAX) != u32::MAX
@@ -452,7 +487,7 @@ impl TargetIsa for X64Isa {
                                     | inst::MInst::Invoke { .. }
                             )
                         })
-                });
+                }));
             s.lower.rbp_on_loop_spill = rbp_ok && !allow_rbp;
             s.lower.allow_rbp = allow_rbp;
             let base_env = self.select_env(win64, vregs, upper::enabled(&features));
@@ -509,16 +544,21 @@ impl X64Isa {
             orig_align.push(align);
         }
         let slot_coloring = forge_codegen::stack_slots::color_stack_slots(func, decls, None, &orig_size, &orig_align);
+        let mut landings = vec![smallvec::SmallVec::<[forge_ir::Block; 1]>::new(); o.funclets.len()];
+        for (to, block) in o.funclets.iter().filter_map(|fl| fl.returns_to) {
+            landings[to].push(block);
+        }
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent { slot_coloring }, None, (features, vregs), ctx, cold_padding)?);
+        let eh = emit::EhFrame::Parent { slot_coloring };
+        pieces.push(self.compile_piece(decls, parent, canary, eh, None, &landings[0], (features, vregs), ctx, cold_padding)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
-        for fl in &o.funclets[1..] {
+        for (k, fl) in o.funclets.iter().enumerate().skip(1) {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
             let eh = emit::EhFrame::Funclet { parent_slot_off: parent_slot_off[..o.funclets[0].func.slots.len()].to_vec() };
             let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
             let fl_func = legal.as_ref().unwrap_or(&fl.func);
             let fl_vregs = VecRegs::of(fl_func, features)?;
-            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (features, fl_vregs), ctx, cold_padding)?);
+            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, &landings[k], (features, fl_vregs), ctx, cold_padding)?);
         }
         funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
             CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
@@ -535,11 +575,13 @@ impl X64Isa {
         canary_slot: Option<u32>,
         eh: emit::EhFrame,
         landing_of: Option<forge_ir::FuncId>,
+        landings: &[forge_ir::Block],
         (features, vregs): (X86Features, VecRegs),
         ctx: &mut CodegenContext,
         cold_padding: bool,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
         let r = (|| {
             s.lower.win64 = true;
@@ -556,7 +598,7 @@ impl X64Isa {
             s.lower.landing_of = landing_of;
             s.emit.eh = Some(eh);
             let mut l = lower::Lower { f, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
-            l.run()?;
+            l.run_with_landings(landings)?;
             // A funclet shares its parent's frame: both keep to `xmm0..xmm15`.
             let env = self.select_env(abi::uses_win64(&f.sig, true), vregs, false);
             let cf = emit::finish(&mut s.lower, &mut s.emit, env, f, decls, self.darwin)?;
@@ -698,6 +740,20 @@ mod wide_vector_tests {
         assert!(!features(&["avx512bw", "avx512vl"]).avx512vbmi);
     }
 
+    #[test]
+    fn scalar_bit_features_are_independent() {
+        for (name, want) in [
+            ("bmi1", X86Features { bmi1: true, ..Default::default() }),
+            ("bmi2", X86Features { bmi2: true, ..Default::default() }),
+            ("lzcnt", X86Features { lzcnt: true, ..Default::default() }),
+            ("popcnt", X86Features { popcnt: true, ..Default::default() }),
+        ] {
+            assert_eq!(features(&[name]), want, "{name}");
+        }
+        let f = features(&["avx2"]);
+        assert!(!f.bmi1 && !f.bmi2 && !f.lzcnt && !f.popcnt);
+    }
+
     /// The flags that select code before AVX-512 (`avx`, `avx2`, `fma`,
     /// `vpclmulqdq`) read the feature names they read before the struct
     /// existed, so no function without an AVX-512 feature compiles
@@ -714,7 +770,7 @@ mod wide_vector_tests {
             ("vpclmulqdq", true, false, false, false, true),
             ("sse4.2", false, false, false, false, false),
             ("pclmulqdq", false, false, false, false, false),
-            ("bmi2", false, false, false, false, false),
+
         ];
         for (name, avx, avx2, fma, f16c, vpclmulqdq) in table {
             let want = X86Features { avx, avx2, fma, f16c, vpclmulqdq, ..X86Features::default() };

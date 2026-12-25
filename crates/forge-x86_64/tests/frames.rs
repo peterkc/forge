@@ -1,6 +1,6 @@
 //! Leaf frames, narrow bit scans and loop entries on x86-64.
 
-use forge_codegen::{CompiledFunction, FramePointers, Triple, UnwindInfo};
+use forge_codegen::{CompiledFunction, FramePointers, TargetIsa, Triple, UnwindInfo};
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 const DARWIN: &str = "x86_64-apple-darwin";
@@ -21,6 +21,50 @@ fn compile_named(ir: &str, triple: &str, name: Option<&str>) -> CompiledFunction
 
 fn count(code: &[u8], bytes: &[u8]) -> usize {
     code.windows(bytes.len()).filter(|w| *w == bytes).count()
+}
+
+#[test]
+fn keep_a_final_one_byte_return_after_a_loop_unless_optimizing_for_size() {
+    // The early exit precedes the loop. Sharing its ret makes a loop
+    // exit jump backwards across any padding inserted at the header.
+    let ir = r#"
+func @sum(i64, i64) -> i64 export {
+block0(n: i64, v: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  brif n, block2(n, v), block1
+block1:
+  return zero
+block2(i: i64, a: i64):
+  m = isub i, one
+  x = iadd a, i
+  brif m, block3, block5
+block3:
+  bit = band i, one
+  brif bit, block2(m, x), block4
+block4:
+  y = iadd x, v
+  jump block2(m, y)
+block5:
+  return x
+}
+"#;
+    let compile_in_order = |src: &str| {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut f = f.clone();
+        f.emit_order = f.layout.clone();
+        let isa = forge_x86_64::isa(Triple::parse(LINUX).unwrap());
+        isa.compile_function(&m.decls, &f, &mut Default::default()).unwrap().code
+    };
+    let code = compile_in_order(ir);
+    assert_eq!(code.last(), Some(&0xc3));
+    assert_eq!(count(&code, &[0xc3]), 2);
+    for mode in ["s", "z"] {
+        let sized = compile_in_order(&ir.replace("export {", &format!("export {{\n  opt_size {mode}")));
+        assert_eq!(count(&sized, &[0xc3]), 1);
+    }
 }
 
 #[test]
@@ -472,6 +516,44 @@ fn a_spilling_loop_next_to_a_cold_call_saves_rbp_and_aligns_the_call() {
     }
 }
 
+/// Six arguments live across a call, in straight-line code.
+const SIX_ACROSS_A_CALL: &str = r#"
+decl @g(i64) -> i64 import
+func @six(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64):
+  r = call @g(a)
+  s1 = iadd r, a
+  s2 = bxor s1, b
+  s3 = iadd s2, c
+  s4 = bxor s3, d
+  s5 = iadd s4, e
+  s6 = bxor s5, f
+  return s6
+}
+"#;
+
+#[test]
+fn rbp_gpr_holds_a_value_in_a_function_without_loops() {
+    let compile_rbp = |on: bool| {
+        let module = forge_ir::parse::parse_module(SIX_ACROSS_A_CALL).unwrap();
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::X64Isa::new(Triple::parse(LINUX).unwrap()).with_frame_pointers(FramePointers::MayOmit).with_rbp_gpr(on);
+        isa.compile_function(&module.decls, body, &mut Default::default()).unwrap()
+    };
+    // Without it, only a call in a loop makes rbp worth its save: the
+    // sixth value goes through a stack slot.
+    let off = compile_rbp(false);
+    assert!(!pushes(&off.code).contains(&5), "{:02x?}", off.code);
+    let on = compile_rbp(true);
+    let code = &on.code;
+    assert!(pushes(code).contains(&5), "push rbp: {code:02x?}");
+    assert_eq!(count(code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {code:02x?}");
+    let UnwindInfo::DwarfCfi(cfi) = &on.unwind else { panic!("{:?}", on.unwind) };
+    let rows = cfi_rows(cfi);
+    assert!(rows.iter().all(|r| r.3 == 7), "CFA from rsp: {rows:?}");
+    assert!(rows.iter().any(|row| row.2.iter().any(|&(r, _)| r == 6)), "rbp is saved: {rows:?}");
+}
+
 #[test]
 fn elf_function_with_a_call_keeps_its_frame_record() {
     let ir = r#"
@@ -608,6 +690,37 @@ block2:
         let cold = compile(&ir.replace("export {\n", "export cold {\n"), LINUX).code;
         assert!(cold.windows(6).any(|w| w[0] == 0x81 && w[1] & 0xf8 == 0xf8 && w[2..6] == orig_bytes), "{pred} {imm} cold narrowed: {cold:02x?}");
         assert!(!cold.windows(3).any(|w| w[0] == 0x83 && w[1] & 0xf8 == 0xf8 && w[2] == narrowed), "{pred} {imm} cold narrowed: {cold:02x?}");
+    }
+}
+
+/// ADC and SBB read the carry of `cmp x, 128`. The imm8 form `cmp x, 127`
+/// answers `x <= 127` through two flags, and its carry misses x = 127.
+#[test]
+fn a_carry_reader_keeps_the_exact_bound_in_opt_size() {
+    for (ty, compare) in [("i16", vec![0x66, 0x81]), ("i32", vec![0x81]), ("i64", vec![0x48, 0x81])] {
+        for (pred, reader) in [("ult", 0xd0u8), ("uge", 0xd8)] {
+            for policy in ["", "  opt_size s\n", "  opt_size z\n"] {
+                let ir = format!(
+                    r#"
+func @count({ty}, i64) -> i64 export {{
+{policy}block0(x: {ty}, n: i64):
+  k = iconst.{ty} 128
+  c = icmp {pred} x, k
+  one = uext.i64 c
+  r = iadd n, one
+  return r
+}}
+"#
+                );
+                let code = compile(&ir, LINUX).code;
+                let bound: &[u8] = if ty == "i16" { &[128, 0] } else { &[128, 0, 0, 0] };
+                let n = compare.len();
+                let exact = |w: &[u8]| w[..n] == compare[..] && w[n] & 0xf8 == 0xf8 && w[n + 1..] == *bound;
+                assert!(code.windows(n + 1 + bound.len()).any(exact), "{ty} {pred} {policy:?}: {code:02x?}");
+                let carry = |w: &[u8]| w[0] == 0x48 && w[1] == 0x83 && w[2] & 0xf8 == reader;
+                assert!(code.windows(3).any(carry), "{ty} {pred} {policy:?}: {code:02x?}");
+            }
+        }
     }
 }
 
@@ -1027,6 +1140,24 @@ fn frame_disps(code: &[u8]) -> (usize, usize) {
         }
     }
     (d8, d32)
+}
+
+#[test]
+fn spilled_loop_branches_on_the_memory_decrement_flags() {
+    // All 24 accumulators cross the branch. Check the final encoding after
+    // register allocation, including any spill reloads on the loop edge.
+    let ir = leaf_loop(24, None).replace("c = icmp ult i1, n", "old = load.i64 n
+  next = isub old, one
+  store next, n
+  c = icmp ne next, z");
+    let code = compile(&ir, LINUX).code;
+    let (short, long) = frame_disps(&code);
+    assert!(short + long > 10, "expected spills: {code:02x?}");
+    // REX.W FF /1 [reg] followed immediately by short or near JZ/JNZ.
+    assert!(code.windows(5).any(|w| {
+        w[0] & 0xf8 == 0x48 && w[1] == 0xff && w[2] & 0xf8 == 0x08
+            && (matches!(w[3], 0x74 | 0x75) || (w[3] == 0x0f && matches!(w[4], 0x84 | 0x85)))
+    }), "{code:02x?}");
 }
 
 #[test]

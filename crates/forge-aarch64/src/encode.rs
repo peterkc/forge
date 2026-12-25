@@ -886,7 +886,13 @@ pub fn enc_vec_reduce(op: VecRedOp, size: u8, rd: u32, rn: u32) -> u32 {
 /// bits for the right shifts).
 pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
     let esize = 8u32 << size;
+    if op == VecShiftOp::Rshrn {
+        debug_assert!(size < 3 && (1..=esize).contains(&u32::from(amt)));
+        let immhb = 2 * esize - u32::from(amt);
+        return 0x0F00_8C00 | (immhb << 16) | (rn << 5) | rd;
+    }
     let (u, opc, immhb) = match op {
+        VecShiftOp::Rshrn => unreachable!(),
         VecShiftOp::Shl => (0, 0b01010, esize + amt as u32),
         VecShiftOp::Ushr => (1, 0b00000, 2 * esize - amt as u32),
         VecShiftOp::Sshr => (0, 0b00000, 2 * esize - amt as u32),

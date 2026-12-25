@@ -3,7 +3,7 @@
 //! The wrapper names a file that does not exist yet (`__FORGE_UNIT_REPORT`)
 //! and a value only that invocation knows (`__FORGE_UNIT_TOKEN`). The
 //! plugin appends lines to the file; the wrapper reads it once rustc has
-//! exited and removes it. Two things go in it:
+//! exited and removes it. It includes:
 //!
 //! * The dylib guard. A crate that can see an impure proc-macro (one that
 //!   writes files or talks to the network) is only stored whole when rustc
@@ -17,6 +17,8 @@
 //!   the last crate was loaded, and with no query seen, is `clean <token>`
 //!   appended. A missing line, a wrong token or any `dylib` line means the
 //!   guard proved nothing.
+//!
+//! * The identity of rustc's locked working session before finalization.
 //!
 //! * Reused backend outputs (`reuse library <store|local> <module>`), so a
 //!   build can say how many crates skipped the optimizer and the code
@@ -108,6 +110,23 @@ fn finish(report: &Report) {
         return;
     }
     let _ = append(report, &format!("clean {}\n", report.token));
+}
+
+/// rustc renames this directory on success. Report its identity while rustc
+/// still owns the working lock, without putting an absolute path in the file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn incremental(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(report) = report()
+        && ARMED.load(Ordering::SeqCst)
+        && let Ok(md) = path.symlink_metadata()
+        && md.is_dir()
+        && let Some(krate) = path.parent().and_then(Path::file_name).and_then(|n| n.to_str())
+        && let Some(prefix) = path.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_suffix("-working"))
+        && !krate.contains(char::is_whitespace) && !prefix.contains(char::is_whitespace)
+    {
+        let _ = append(report, &format!("incremental {} {} {} {krate} {prefix}\n", report.token, md.dev(), md.ino()));
+    }
 }
 
 /// A module's optimized object and IR came from the backend's own

@@ -457,7 +457,7 @@ fn has_prefer_dynamic(inv: &Invocation<'_>) -> bool {
 
 /// Forge's whole-program LTO (`FORGE_LTO`, read by the plugin as on unless
 /// empty, `0`, or `local`). The front-end sets it for a profile with `lto` and
-/// passes cargo `CARGO_PROFILE_<NAME>_LTO=false`, so rustc sees no `-C lto`.
+/// sets `lto = false` for Cargo, so rustc sees no `-C lto`.
 fn forge_lto_enabled(forge_lto: Option<&str>) -> bool {
     forge_lto.is_some_and(|v| !matches!(v, "" | "0" | "local"))
 }
@@ -1780,7 +1780,7 @@ mod tests {
         );
 
         // Forge whole-program LTO (`FORGE_LTO` set and not `0`): rustc sees no
-        // `-C lto`, as the front-end passes cargo `CARGO_PROFILE_*_LTO=false`.
+        // `-C lto`, as the front-end sets `lto = false` for Cargo.
         for on in ["1", "auto", "fat"] {
             assert_eq!(
                 check_lto("linux", "x86_64-unknown-linux-gnu", &[], true, Some(on)),

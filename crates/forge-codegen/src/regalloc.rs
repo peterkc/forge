@@ -109,6 +109,10 @@ pub const INST_REUSE_HINT: u8 = 2;
 /// operand 0 may as well take the register of operand 2 (the ISA then
 /// swaps the two inputs instead of copying).
 pub const INST_REUSE_COMMUTES: u8 = 8;
+/// Instruction flag, with [`INST_REUSE_HINT`]: the operation has a form that
+/// writes another register at the same cost (x86 `lea` for an add), so a copy
+/// elsewhere matters more.
+pub const INST_REUSE_FREE: u8 = 16;
 /// Instruction flag, on the terminator of a block whose last call may
 /// unwind: the successors after the first are entered from that call, not
 /// from the end of the block.
@@ -362,6 +366,43 @@ pub fn scale_pgo_weight(cnt: u64, max_cnt: u64) -> u32 {
 fn forward_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
+}
+
+/// How a register is freed when every one is taken
+/// ([`RegAllocator::set_evict_policy`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvictPolicy {
+    /// By how hot the occupants are, then (in loops) the cost of their
+    /// spill, then the distance to their next use.
+    #[default]
+    NextUse,
+    /// By the stores and reloads each choice costs, at the weights of the
+    /// blocks they happen in: those of the occupants, or those of the new
+    /// interval waiting in its slot until its first use.
+    Cost,
+}
+
+/// Opt-in allocator choices that a backend takes from its configuration
+/// ([`RegAllocator::set_options`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RaOptions {
+    /// See [`RegAllocator::set_reforward`].
+    pub reforward: bool,
+    /// See [`RegAllocator::set_evict_policy`].
+    pub evict: EvictPolicy,
+}
+
+impl RaOptions {
+    /// `FORGE_RA_REFORWARD=1` sets `reforward`, `FORGE_RA_EVICT=cost`
+    /// selects [`EvictPolicy::Cost`].
+    pub fn from_env() -> Self {
+        let evict = if std::env::var("FORGE_RA_EVICT").is_ok_and(|v| v == "cost") { EvictPolicy::Cost } else { EvictPolicy::NextUse };
+        RaOptions { reforward: std::env::var_os("FORGE_RA_REFORWARD").is_some(), evict }
+    }
+
+    pub fn cache_bits(self) -> u64 {
+        u64::from(self.reforward) | u64::from(self.evict == EvictPolicy::Cost) << 1
+    }
 }
 
 /// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
@@ -2287,6 +2328,30 @@ fn range_holders(occ: &[(Range, u32)], range: Range) -> impl Iterator<Item = u32
     occ[start..].iter().take_while(move |(r, _)| r.from < range.to).map(|&(_, id)| id)
 }
 
+/// For each block, the one that weighs more than all others leading to it, or
+/// `NONE`: also with only one block leading to it.
+fn heaviest_ways_in(f: &RaFunc, weight: &[u32]) -> Vec<u32> {
+    // The heaviest so far, its weight, and the most of the others.
+    let mut found = vec![(NONE, 0u32, None::<u32>); f.blocks.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for &t in &f.succs[block.succ_start as usize..(block.succ_start + block.succ_len) as usize] {
+            let (first, most, other) = &mut found[t as usize];
+            if *first == b as u32 {
+                continue;
+            }
+            if *first == NONE || weight[b] > *most {
+                if *first != NONE {
+                    *other = Some(*most);
+                }
+                (*first, *most) = (b as u32, weight[b]);
+            } else {
+                *other = (*other).max(Some(weight[b]));
+            }
+        }
+    }
+    found.into_iter().map(|(first, most, other)| if other.is_some_and(|o| o < most) { first } else { NONE }).collect()
+}
+
 /// The only other piece that holds this register across any of `ranges`,
 /// an empty register, or `Err` for multiple holders.
 fn copy_holder(occ: &[(Range, u32)], ranges: &[Range], skip: u32) -> Result<Option<u32>, ()> {
@@ -2505,6 +2570,10 @@ pub struct RegAllocator {
     branching_loop_heuristics: bool,
     /// See [`RegAllocator::set_loop_spill_costs`].
     loop_spill_costs: bool,
+    /// See [`RegAllocator::set_reforward`].
+    reforward: bool,
+    /// See [`RegAllocator::set_evict_policy`].
+    evict_policy: EvictPolicy,
 
     unhandled: BinaryHeap<Reverse<u64>>,
     unhandled_init: Vec<u64>,
@@ -2607,6 +2676,10 @@ impl RegAllocator {
         const FAST_SPILL_COLOR_THRESHOLD: u32 = 32;
         if out.num_spill_slots > if self.fast { FAST_SPILL_COLOR_THRESHOLD } else { 0 } {
             color_spill_slots(f, env, &self.block_weight, out);
+            if self.reforward && !self.fast && forward_enabled() && self.has_spills {
+                let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
+                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
+            }
         }
         debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
         if edit_stats_enabled() {
@@ -3672,7 +3745,8 @@ impl RegAllocator {
     /// Otherwise, splits each loop's base weight across non-cold non-exit
     /// branches in topological order over intra-loop DAG edges so shallower
     /// branches outrank deeper nested arms (for example in cascading if/else
-    /// chains like UTF-8 or varint decoding).
+    /// chains like UTF-8 or varint decoding). An exit takes no share, see
+    /// [`Self::count_staying_succs`].
     fn compute_copy_weights(&mut self, f: &RaFunc) {
         let nb = f.blocks.len();
         self.copy_weight.clear();
@@ -3713,6 +3787,7 @@ impl RegAllocator {
             }
         }
 
+        let n_stay = self.count_staying_succs(f);
         self.copy_weight.resize(nb, 0);
         let mut queue = std::mem::take(&mut self.tmp_blocks);
         queue.clear();
@@ -3728,17 +3803,9 @@ impl RegAllocator {
             head += 1;
             let fb = self.copy_weight[b];
             let bl = &f.blocks[b];
-            let bw_b = self.block_weight[b];
             let start = bl.succ_start as usize;
             let end = (bl.succ_start + bl.succ_len) as usize;
-            let mut n_stay = 0u32;
-            for &succ in &f.succs[start..end] {
-                let s = succ as usize;
-                if !f.is_block_cold(s) && self.block_weight[s] >= bw_b {
-                    n_stay += 1;
-                }
-            }
-            let share = fb.checked_div(n_stay).map_or(0, |q| q.max(1));
+            let share = fb.checked_div(n_stay[b]).map_or(0, |q| q.max(1));
             for (off, &succ) in f.succs[start..end].iter().enumerate() {
                 let s = succ as usize;
                 if is_dag_edge(b, start + off, s) {
@@ -3756,6 +3823,64 @@ impl RegAllocator {
                 *w = cap_of(b);
             }
         }
+    }
+
+    /// Per block: how many of its edges share its frequency in
+    /// [`Self::compute_copy_weights`]. In a loop these are the edges that can
+    /// come back to its header. The place of a block does not tell: the edge
+    /// block of an exit, or a whole path that returns, is laid out among the
+    /// blocks of the loop it leaves.
+    ///
+    /// Goes through the blocks backwards, so that all but the edges to a
+    /// block above know which loops their target comes back to. Loops nest by
+    /// position: of two loops around a block, the inner one has the higher
+    /// header. Loops are kept as header + 1, and 0 is no loop.
+    fn count_staying_succs(&self, f: &RaFunc) -> Vec<u32> {
+        let nb = f.blocks.len();
+        let mut n_stay = vec![0u32; nb];
+        // Per block, the innermost loop it can come back to.
+        let mut inner = vec![0u32; nb];
+        // Per loop header, the next loop out that its blocks come back to.
+        let mut outer = vec![0u32; nb];
+        for b in (0..nb).rev() {
+            if f.is_block_cold(b) {
+                continue;
+            }
+            let bl = &f.blocks[b];
+            for k in bl.succ_start as usize..(bl.succ_start + bl.succ_len) as usize {
+                let s = f.succs[k] as usize;
+                if f.is_block_cold(s) {
+                    continue;
+                }
+                let mut t = if s > b {
+                    inner[s]
+                } else if self.has_loops && self.loop_edge[k] {
+                    s as u32 + 1
+                } else {
+                    self.loop_inner[s].wrapping_add(1)
+                };
+                // The edge enters the loops that start below it.
+                while t > b as u32 + 1 {
+                    t = outer[t as usize - 1];
+                }
+                let (mut hi, mut lo) = (inner[b].max(t), inner[b].min(t));
+                if t > inner[b] {
+                    inner[b] = t;
+                    n_stay[b] = 0;
+                }
+                if t == inner[b] && self.block_weight[s] >= self.block_weight[b] {
+                    n_stay[b] += 1;
+                }
+                // What comes back to both loops makes the outer one hold the
+                // inner one.
+                while lo != 0 && lo != hi {
+                    let o = &mut outer[hi as usize - 1];
+                    (hi, lo) = ((*o).max(lo), (*o).min(lo));
+                    *o = hi;
+                }
+            }
+        }
+        n_stay
     }
 
     /// Indexes `copy_edges` per vreg, weighted by block (loop depth and branch frequency).
@@ -3995,6 +4120,23 @@ impl RegAllocator {
     /// dispatch itself.
     pub fn set_loop_spill_costs(&mut self, on: bool) {
         self.loop_spill_costs = on;
+    }
+
+    /// Whether to forward reloads again after spill-slot coloring: a block
+    /// parameter and its arguments, or values whose lives do not overlap,
+    /// may now name one slot, and a register that holds the value of that
+    /// slot needs no reload under the other name. Off by default.
+    pub fn set_reforward(&mut self, on: bool) {
+        self.reforward = on;
+    }
+
+    pub fn set_evict_policy(&mut self, policy: EvictPolicy) {
+        self.evict_policy = policy;
+    }
+
+    pub fn set_options(&mut self, options: RaOptions) {
+        self.set_reforward(options.reforward);
+        self.set_evict_policy(options.evict);
     }
 
     pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)], env: &RegEnv) {
@@ -5020,6 +5162,11 @@ impl RegAllocator {
         // Weight of the store and the reload that evicting the occupant of
         // the register costs (see `set_loop_spill_costs`).
         let mut reg_spill_cost = [0u32; PREG_LIMIT as usize];
+        // What evicting the occupants of the register costs under
+        // `EvictPolicy::Cost`: the stores they still need and their
+        // reloads, at the weights of the blocks they happen in.
+        let mut reg_evict_cost = [0u32; PREG_LIMIT as usize];
+        let by_cost = self.evict_policy == EvictPolicy::Cost;
         let (start, end, first_use, vreg, class) = {
             let cur = &self.intervals[id as usize];
             (cur.start(), cur.end(), cur.next_reg_use(&self.uses, cur.start()), cur.vreg, cur.class)
@@ -5042,6 +5189,10 @@ impl RegAllocator {
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
                     reg_has_vreg[r] = true;
+                    if by_cost {
+                        let store = if self.is_remat(it.vreg) { 0 } else { self.spill_store_weight(it.vreg) };
+                        reg_evict_cost[r] = reg_evict_cost[r].saturating_add(store.saturating_add(reload_weight));
+                    }
                     if spill_costs && !self.is_remat(it.vreg) {
                         let cost = self.spill_store_weight(it.vreg).saturating_add(reload_weight);
                         reg_spill_cost[r] = reg_spill_cost[r].max(cost);
@@ -5120,7 +5271,7 @@ impl RegAllocator {
                 best = Some((r, key));
             }
         }
-        let spill_cur = match best {
+        let mut spill_cur = match best {
             None => true,
             Some((reg, (best_tier, _, _, _, _, _))) if (fu & !1) > start => {
                 let ri = reg.index();
@@ -5158,6 +5309,30 @@ impl RegAllocator {
             }
             Some(_) => false,
         };
+        let mut best = best.map(|(r, _)| r);
+        if by_cost {
+            // The cheapest register to free, against `cur` waiting in its
+            // slot until its first use. A tie keeps the choice above.
+            let cur_wait = if (fu & !1) > start {
+                let fu_w = self.block_weight[self.inst_block[(fu / 2) as usize] as usize];
+                (if self.is_remat(vreg) { 0 } else { self.spill_store_weight(vreg) }).saturating_add(fu_w)
+            } else {
+                u32::MAX
+            };
+            let cheapest = regs
+                .iter()
+                .copied()
+                .filter(|r| use_pos[r.index()] > fu)
+                .min_by_key(|&r| (reg_evict_cost[r.index()], Reverse(use_pos[r.index()]), Some(r) != hint));
+            if let Some(r) = cheapest {
+                let c = reg_evict_cost[r.index()];
+                if c < cur_wait {
+                    (best, spill_cur) = (Some(r), false);
+                } else if c > cur_wait {
+                    spill_cur = true;
+                }
+            }
+        }
         if spill_cur {
             // Every register is needed before `cur` needs one, or every
             // candidate is hotter than `cur` and `cur` can wait in a spill
@@ -5178,7 +5353,7 @@ impl RegAllocator {
             }
             return Ok(());
         }
-        let reg = best.unwrap().0;
+        let reg = best.unwrap();
         self.assign(id, reg, env);
         if block_pos[reg.index()] < end {
             let child = self.split(id, block_pos[reg.index()] & !1);
@@ -5480,7 +5655,8 @@ impl RegAllocator {
         let mut links = std::mem::take(&mut self.copy_links);
         links.clear();
         let mut has_moves = false;
-        let mut add = |from: u32, to: u32, gap: u32, edge: bool, avoid: bool| {
+        let mut ways_in: Vec<u32> = Vec::new();
+        let mut add = |from: u32, to: u32, gap: u32, edge: bool, avoid: bool, free: bool| {
             if from == to || (from < PREG_LIMIT && to < PREG_LIMIT) {
                 return;
             }
@@ -5497,13 +5673,23 @@ impl RegAllocator {
             let b = self.inst_block[gap as usize] as usize;
             let block = &f.blocks[b];
             let mut weight = self.copy_weight[b];
-            // A remaining copy can keep an edge block and its jump alive.
+            // A remaining copy can keep an edge block and its jump alive. The
+            // heaviest of several ways into a later block falls into it: no jump.
             if edge && b != 0 && block.succ_len == 1 && block.inst_end - block.inst_start == 1
                 && f.insts[gap as usize].op_len == 0 && f.insts[gap as usize].clobber == NO_CLOBBER
             {
-                weight = weight.saturating_mul(2);
+                if ways_in.is_empty() {
+                    ways_in = heaviest_ways_in(f, &self.copy_weight);
+                }
+                let to = f.succs[block.succ_start as usize] as usize;
+                if to <= b || ways_in[to] != b as u32 {
+                    weight = weight.saturating_mul(2);
+                }
             }
             debug_assert!(weight & AVOID_LINK == 0);
+            if free {
+                weight = weight.div_ceil(2);
+            }
             if avoid {
                 weight |= AVOID_LINK;
             }
@@ -5528,7 +5714,7 @@ impl RegAllocator {
             } else {
                 endpoint(ops[1].reg, 2 * i)
             };
-            add(src, dst, i, false, false);
+            add(src, dst, i, false, false, flags & INST_REUSE_FREE != 0);
             // A non-commuting two-address operation whose result takes the
             // register of `rm` incurs an extra scratch-bounce copy.
             if flags & INST_REUSE_HINT != 0
@@ -5538,13 +5724,13 @@ impl RegAllocator {
             {
                 let rm = endpoint(o2.reg, 2 * i);
                 if rm != src {
-                    add(rm, dst, i, false, true);
+                    add(rm, dst, i, false, true, false);
                 }
             }
         }
         for &t in &self.transfers {
             if t.from != NONE {
-                add(PREG_LIMIT + t.from, PREG_LIMIT + t.to, t.gap, t.phase != 2, false);
+                add(PREG_LIMIT + t.from, PREG_LIMIT + t.to, t.gap, t.phase != 2, false, false);
             }
         }
         self.copy_links = links;
@@ -5750,7 +5936,7 @@ impl RegAllocator {
     /// any one piece would split their copies. Try moving a small connected
     /// group together, preserving its internal copies.
     fn recolor_groups(&mut self, occ: &mut Vec<Vec<(Range, u32)>>, scores: &mut CopyScores, mut built: bool) {
-        const MAX_PIECES: usize = 6;
+        const MAX_PIECES: usize = 32;
         // Occupancy-list updates shift ranges. Keep the extra search
         // bounded and leave large functions on the existing path.
         let mut swaps_left = if self.inst_block.len() <= 4096 { 96 } else { 0 };
@@ -7397,6 +7583,69 @@ mod copy_optimization_tests {
         assert_eq!(occ[1].iter().map(|&(_, id)| id).collect::<Vec<_>>(), [0, 1]);
     }
 
+    /// The state of a loop over text: a dozen pieces and more that already share
+    /// a register, and copies at both ends of the chain.
+    #[test]
+    fn long_coalesced_group_moves_together() {
+        for (pieces, moves) in [(7u32, true), (32, true), (33, false)] {
+            let mut allocator = RegAllocator::new();
+            allocator.fixed.resize_with(PREG_LIMIT as usize, Vec::new);
+            allocator.fixed_copy.resize(4 * pieces as usize, None);
+            for id in 0..pieces {
+                allocator.intervals.push(Interval {
+                    vreg: id,
+                    class: RegClass::Int,
+                    ranges: smallvec::smallvec![Range { from: 4 * id, to: 4 * id + 4 }],
+                    use_range: 0..0,
+                    reg: 0,
+                    spilled: false,
+                    lazy_until: 0,
+                    scan: 0,
+                });
+            }
+            let mut links: Vec<_> = (1..pieces).map(|id| CopyLink { from: PREG_LIMIT + id - 1, to: PREG_LIMIT + id, weight: 1 }).collect();
+            links.push(CopyLink { from: PREG_LIMIT, to: 1, weight: 1 });
+            links.push(CopyLink { from: PREG_LIMIT + pieces - 1, to: 1, weight: 1 });
+            for id in 0..pieces {
+                allocator.affinity_start.push(allocator.affinities.len() as u32);
+                for l in &links {
+                    if l.from == PREG_LIMIT + id {
+                        allocator.affinities.push((l.to, l.weight));
+                    } else if l.to == PREG_LIMIT + id {
+                        allocator.affinities.push((l.from, l.weight));
+                    }
+                }
+            }
+            allocator.affinity_start.push(allocator.affinities.len() as u32);
+            allocator.copy_links = links;
+            allocator.recolor_groups(&mut Vec::new(), &mut CopyScores::new(), false);
+            assert!(allocator.intervals.iter().all(|it| it.reg == u8::from(moves)), "{pieces} pieces");
+        }
+    }
+
+    #[test]
+    fn heaviest_way_into_a_block_is_the_only_one_so_heavy() {
+        let ways = |succs: &[&[u32]], weight: &[u32]| {
+            let mut f = RaFunc::default();
+            for s in succs {
+                let succ_start = f.succs.len() as u32;
+                f.succs.extend_from_slice(s);
+                f.blocks.push(RaBlock { succ_start, succ_len: s.len() as _, ..Default::default() });
+            }
+            heaviest_ways_in(&f, weight)
+        };
+        // 0 -> 1, 2; 1 -> 3; 2 -> 3: both orders, then as heavy, then alone.
+        let diamond: &[&[u32]] = &[&[1, 2], &[3], &[3], &[]];
+        assert_eq!(ways(diamond, &[8, 5, 3, 8]), [NONE, NONE, NONE, 1]);
+        assert_eq!(ways(diamond, &[8, 3, 5, 8]), [NONE, NONE, NONE, 2]);
+        assert_eq!(ways(diamond, &[8, 4, 4, 8]), [NONE; 4]);
+        // Two ways from one block are one.
+        assert_eq!(ways(&[&[1, 1], &[]], &[8, 8]), [NONE; 2]);
+        // The second heaviest counts whichever comes first.
+        assert_eq!(ways(&[&[3], &[3], &[3], &[]], &[2, 7, 7, 1]), [NONE; 4]);
+        assert_eq!(ways(&[&[3], &[3], &[3], &[]], &[7, 2, 6, 1]), [NONE, NONE, NONE, 0]);
+    }
+
     #[test]
     fn copy_group_swap_respects_fixed_registers_and_hot_copies() {
         for fixed in [false, true] {
@@ -7670,6 +7919,7 @@ mod hotness_eviction_tests {
 
         let mut ra = RegAllocator::new();
         let mut out = RaOutput::default();
+        ra.set_evict_policy(EvictPolicy::NextUse);
         ra.run(&f, &int_env(4), &mut out).unwrap();
 
         assert_eq!(ra.spill_slot[ip.index()], NONE, "`ip` must stay in register:\n{}", ra.dump());
@@ -7680,6 +7930,22 @@ mod hotness_eviction_tests {
             let blk = ra.inst_block[e.gap as usize];
             assert_eq!(blk, 5, "unexpected spill/reload outside rare arm B5: {e:?} (block {blk})");
         }
+        let next_use_weight = ra.int_loop_spill_weight(&out);
+
+        // By cost, `t0` costs a store and a reload in B5, `ip` only the
+        // reload: it was stored once, before the loop.
+        ra.set_evict_policy(EvictPolicy::Cost);
+        ra.run(&f, &int_env(4), &mut out).unwrap();
+        assert_eq!(ra.spill_slot[t0.index()], NONE, "`t0` keeps its register:\n{}", ra.dump());
+        assert_ne!(ra.spill_slot[ip.index()], NONE, "`ip` waits in its slot:\n{}", ra.dump());
+        assert_eq!(ra.spill_slot[sp.index()], NONE, "{}", ra.dump());
+        assert_eq!(ra.spill_slot[vm.index()], NONE, "{}", ra.dump());
+        for e in &out.edits {
+            let blk = ra.inst_block[e.gap as usize] as usize;
+            let reload_in_b5 = blk == 5 && matches!(e.from, Loc::Stack(_));
+            assert!(reload_in_b5 || ra.loop_inner[blk] == NONE, "store or reload in the loop: {e:?} (block {blk})\n{:?}", out.edits);
+        }
+        assert!(ra.int_loop_spill_weight(&out) < next_use_weight, "{:?}", out.edits);
     }
 
     #[test]
@@ -7731,11 +7997,22 @@ mod hotness_eviction_tests {
 
         let mut ra = RegAllocator::new();
         let mut out = RaOutput::default();
+        ra.set_evict_policy(EvictPolicy::NextUse);
         ra.run(&f, &int_env(3), &mut out).unwrap();
 
         assert_eq!(ra.spill_slot[h0.index()], NONE, "hottest loop reg `h0` must not be evicted:\n{}", ra.dump());
         assert_eq!(ra.spill_slot[h1.index()], NONE, "medium-hot loop reg `h1` must not be evicted:\n{}", ra.dump());
         assert_ne!(ra.spill_slot[h2.index()], NONE, "lowest-weight tier-2 reg `h2` should be evicted:\n{}", ra.dump());
+        let next_use_weight = ra.int_loop_spill_weight(&out);
+
+        // By cost, `h1` and `h2` cost the same (stored before the loop,
+        // reloaded on the way out of B4): either may go, never `h0`.
+        ra.set_evict_policy(EvictPolicy::Cost);
+        ra.run(&f, &int_env(3), &mut out).unwrap();
+        assert_eq!(ra.spill_slot[h0.index()], NONE, "{}", ra.dump());
+        let spilled = [h1, h2].iter().filter(|v| ra.spill_slot[v.index()] != NONE).count();
+        assert_eq!(spilled, 1, "{}", ra.dump());
+        assert_eq!(ra.int_loop_spill_weight(&out), next_use_weight, "{:?}", out.edits);
     }
 
     #[test]
@@ -9025,6 +9302,7 @@ mod hotness_eviction_tests {
         let f = carried_and_invariant_loop(1);
         let (mut ra, mut out) = (RegAllocator::new(), RaOutput::default());
         let mut turn = |costs: bool| {
+            ra.set_evict_policy(EvictPolicy::NextUse);
             ra.set_loop_spill_costs(costs);
             ra.run(&f, &int_env(5), &mut out).unwrap();
             let ((s1, r1), (s2, r2)) = (spill_moves_in(&f, &out, 1), spill_moves_in(&f, &out, 2));
@@ -9036,6 +9314,26 @@ mod hotness_eviction_tests {
         let (stores, reloads, dump) = turn(true);
         assert_eq!(stores, 0, "no store on each turn:\n{dump}");
         assert_eq!(reloads, 2, "one per invariant:\n{dump}");
+    }
+
+    #[test]
+    fn cost_eviction_keeps_loop_carried_values_with_or_without_loop_costs() {
+        // The invariants go: each costs one reload per turn, a carried value
+        // a store and a reload. Also in a loop with many arms, where the
+        // loop costs are off: whichever arm runs, the reloads are the same.
+        let (mut ra, mut out) = (RegAllocator::new(), RaOutput::default());
+        ra.set_evict_policy(EvictPolicy::Cost);
+        for arms in [1, MAX_TURN_ARMS - 1, MAX_TURN_ARMS, 2 * MAX_TURN_ARMS] {
+            let f = carried_and_invariant_loop(arms);
+            for costs in [false, true] {
+                ra.set_loop_spill_costs(costs);
+                ra.run(&f, &int_env(5), &mut out).unwrap();
+                let moves: Vec<_> = (1..2 + arms).map(|b| spill_moves_in(&f, &out, b)).collect();
+                let stores: usize = moves.iter().map(|m| m.0).sum();
+                let reloads: usize = moves.iter().map(|m| m.1).sum();
+                assert_eq!((stores, reloads), (0, 2), "{arms} arms, costs {costs}: {moves:?}\n{}", ra.dump());
+            }
+        }
     }
 
     #[test]
@@ -9085,6 +9383,7 @@ mod hotness_eviction_tests {
         let (mut ra, mut out) = (RegAllocator::new(), RaOutput::default());
         let mut loop_moves = |arms: usize, costs: bool| {
             let f = carried_and_invariant_loop(arms);
+            ra.set_evict_policy(EvictPolicy::NextUse);
             ra.set_loop_spill_costs(costs);
             ra.run(&f, &int_env(5), &mut out).unwrap();
             (1..2 + arms).map(|b| spill_moves_in(&f, &out, b)).collect::<Vec<_>>()
@@ -9210,6 +9509,66 @@ mod hotness_eviction_tests {
         );
         let b2_copies = out.edits.iter().filter(|e| e.gap == b2_gap).count();
         assert_eq!(b2_copies, 0, "fast-path edge B2 should have zero copy edits: {:?}", out.edits);
+    }
+
+    /// The copy weights of a function that is only control flow, given the
+    /// successors of each block.
+    fn copy_weights(blocks: &[&[u32]]) -> Vec<u32> {
+        let mut f = RaFunc::default();
+        for succs in blocks {
+            f.begin_block();
+            inst(&mut f, &[]);
+            for &s in *succs {
+                f.add_succ(s);
+            }
+        }
+        let mut ra = RegAllocator::new();
+        ra.run(&f, &int_env(4), &mut RaOutput::default()).unwrap();
+        ra.copy_weight
+    }
+
+    #[test]
+    fn loop_exits_take_no_share_of_the_frequency() {
+        // The edge blocks of the exits (3 and 5, or 4) are laid out in the loop.
+        let two_exits = copy_weights(&[&[1], &[2, 3], &[4, 5], &[6], &[6], &[1], &[]]);
+        assert_eq!(two_exits[1..6], [256; 5]);
+        let other_order = copy_weights(&[&[1], &[2, 3], &[6], &[4, 5], &[1], &[6], &[]]);
+        assert_eq!(other_order[1..5], [256; 4]);
+        // An exit that is a path of its own (3 and 4), with a branch in it.
+        let returns = copy_weights(&[&[1], &[2, 5], &[3, 4], &[], &[], &[1]]);
+        assert_eq!(returns[1..], [256, 256, 128, 128, 256]);
+        // Branches that stay (2 and 4) still share the frequency, exit or not.
+        let split = copy_weights(&[&[1], &[2, 3, 4], &[5], &[6], &[5], &[1], &[]]);
+        assert_eq!(split[1..6], [256, 128, 128, 128, 256]);
+        // So does one (4) that is laid out below the block it goes on with.
+        let below = copy_weights(&[&[1], &[2, 4], &[3], &[5], &[3], &[6, 7], &[1], &[]]);
+        assert_eq!(below[1..7], [256, 128, 256, 128, 256, 256]);
+    }
+
+    #[test]
+    fn exits_of_nested_loops_take_no_share_of_the_frequency() {
+        // Out of the inner loop (3 to 7) by an edge block (5) that goes on
+        // with the outer one (1 to 8).
+        let to_outer = copy_weights(&[&[1], &[2, 9], &[3], &[4, 5], &[6, 7], &[1], &[8], &[3], &[1], &[]]);
+        assert_eq!(to_outer[1..9], [256, 256, 4096, 4096, 4096, 4096, 4096, 256]);
+        // The loop at 3 is on a path that leaves the outer one (1 to 6).
+        let last_loop = copy_weights(&[&[1], &[2, 6], &[3], &[4, 5], &[3], &[], &[1]]);
+        assert_eq!([last_loop[1], last_loop[2], last_loop[6]], [256; 3]);
+        // The same, but the outer loop goes on after the loop at 3.
+        let inner_loop = copy_weights(&[&[1], &[2, 6], &[3], &[4, 5], &[3], &[1], &[1]]);
+        assert_eq!([inner_loop[1], inner_loop[2], inner_loop[6]], [256, 128, 128]);
+        // The loop at 3 (to 9) goes on with the outer one (1 to 10) from the
+        // loop at 5 in it only, and returns otherwise.
+        let from_innermost = copy_weights(&[
+            &[1], &[2, 10], &[3], &[4, 11], &[5], &[6, 7], &[1], &[8, 9], &[5], &[3], &[1], &[],
+        ]);
+        assert_eq!([from_innermost[1], from_innermost[2], from_innermost[10]], [256, 128, 128]);
+        // The loop at 6 goes on with both loops around it: the exit (4) of the
+        // one at 3 (to 10) still leaves that one.
+        let to_both = copy_weights(&[
+            &[1], &[2, 11], &[3], &[4, 5], &[1], &[6], &[7, 8], &[1], &[9, 10], &[6], &[3], &[1],
+        ]);
+        assert_eq!([to_both[3], to_both[5]], [4096; 2]);
     }
 }
 

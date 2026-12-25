@@ -924,6 +924,43 @@ fn restores(w: u32) -> bool {
 }
 
 #[test]
+fn empty_branch_target_keeps_its_fallthrough_exit() {
+    use forge_codegen::{CodegenContext, Triple};
+
+    // Forwarding block3 makes both arms of block2 fall through to block4.
+    // For p = 0 the entry branch still lands at the start of block2.
+    let ir = r#"
+func @f(i32) export {
+block0(p: i32):
+  brif p, block1, block2
+block1:
+  return
+block2:
+  brif p, block3, block4
+block3:
+  jump block4
+block4:
+  return
+}
+"#;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let traps = ir.replace("return", "trap 1");
+    for (src, exit) in [(ir, RET), (traps.as_str(), enc_brk(1))] {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        for fast in [false, true] {
+            let mut ctx = CodegenContext::new();
+            ctx.fast = fast;
+            let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+            let words = code_words(&cf.code);
+            let expected = [enc_cbz(false, Size::W, 0, 8), exit, exit];
+            assert_eq!(words, expected, "fast={fast}: {words:08x?}");
+        }
+    }
+}
+
+#[test]
 fn many_hot_returns_share_the_first_epilogue() {
     for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
         let code = code_words(&compile_one(triple, MANY_RETURNS, "pick").code);
@@ -983,6 +1020,84 @@ fn shared_epilogues_keep_windows_unwind_epilogues_exact() {
     ends.sort_unstable();
     assert_eq!(ends, rets, "{epilogues:?} {code:08x?}");
     assert_eq!(rets.len(), 1, "{code:08x?}");
+}
+
+#[test]
+fn wide_indexed_accesses_share_a_base_and_fold_the_scale() {
+    let src = r#"func @lookup(i64, i64) -> i64 export {
+block0(i: i64, j: i64):
+  three = iconst.i64 3
+  x = ishl i, three
+  base = iconst.i64 70373039144960
+  p = iadd x, base
+  a = load.i64 p
+  y = ishl j, three
+  field = iconst.i64 70373039144984
+  q = iadd field, y
+  store a, q-8
+  return a
+}
+"#;
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"] {
+        let words = |src: &str| code_words(&compile_one(triple, src, "lookup").code);
+        let code = words(src);
+        // MOVZ base; LDR [base, i, LSL #3]; ADD tmp, base, j, LSL #3; STR [tmp, #16].
+        let bases: Vec<_> = code.iter().filter(|&&w| w & !31 == 0xd2c8_0020).collect();
+        assert_eq!(bases.len(), 1, "{triple}: {code:08x?}");
+        let rn = (bases[0] & 31) << 5;
+        assert!(code.iter().any(|&w| w & 0xffe0_ffe0 == 0xf860_7800 | rn), "{code:08x?}");
+        let add = code.iter().find(|&&w| w & 0xffe0_ffe0 == 0x8b00_0c00 | rn).unwrap();
+        assert!(code.iter().any(|&w| w & !31 == 0xf900_0800 | ((add & 31) << 5)), "{code:08x?}");
+
+        // A shared shift remains available to an integer user.
+        let shared = words(&src.replace("return a", "z = bxor a, x\n  return z"));
+        assert!(shared.iter().any(|&w| w & 0xffe0_fc00 == 0xf860_7800), "{shared:08x?}");
+        // Do not keep a rematerialized base live through a call.
+        let call = format!("decl @observe(i64) import\n{}", src.replace("  y = ", "  call @observe(a)\n  y = "));
+        let code = words(&call);
+        assert_eq!(code.iter().filter(|&&w| w & !31 == 0xd2c8_0020).count(), 2, "{code:08x?}");
+        // A shared address, incompatible shift, or ordinary field cannot use this fold.
+        for other in [
+            src.replace("return a", "return p"),
+            src.replace("iconst.i64 3\n", "iconst.i64 2\n"),
+            src.replace("70373039144960", "4096"),
+        ] {
+            let code = words(&other);
+            assert!(!code.iter().any(|&w| w & 0xffe0_fc00 == 0xf860_7800), "{other}\n{code:08x?}");
+        }
+    }
+}
+
+#[test]
+fn wide_indexed_displacement_limits() {
+    let load = |base: i64, offset: i32| {
+        let src = format!("func @get(i64) -> i64 export {{
+block0(i: i64):
+  k = iconst.i64 {base}
+  n = iconst.i64 3
+  x = ishl i, n
+  p = iadd k, x
+  a = load.i64 volatile p{offset:+}
+  return a
+}}
+");
+        code_words(&compile_one("aarch64-apple-darwin", &src, "get").code)
+    };
+    let base = 0x4001_0000_0000;
+    for off in [255, 256, 257, 32760, 32768] {
+        let code = load(base, off);
+        let word = match off {
+            255 => 0xf84f_f000, // LDUR #255
+            256 => 0xf940_8000, // LDR #256
+            32760 => 0xf97f_fc00, // LDR #4095 * 8
+            _ => 0xf860_7800, // Unencodable field: use the full constant.
+        };
+        let mask = if word == 0xf860_7800 { 0xffe0_fc00 } else { 0xffff_fc00 };
+        assert!(code.iter().any(|&w| w & mask == word), "{off}: {code:08x?}");
+    }
+    // Combine the address and the signed memory offset modulo 2^64.
+    assert_eq!(load(i64::MAX, 1), load(i64::MIN, 0));
+    assert_eq!(load(-base + 24, -8), load(-base, 16));
 }
 
 #[test]

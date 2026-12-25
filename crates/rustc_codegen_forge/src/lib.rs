@@ -146,11 +146,11 @@ pub(crate) fn is_win64(target: &rustc_target::spec::Target) -> bool {
 
 #[inline]
 pub(crate) fn layout_align(layout: rustc_middle::ty::layout::TyAndLayout<'_>) -> rustc_abi::Align {
-    #[cfg(forge_rustc_1_102)]
+    #[cfg(forge_rustc_1_101)]
     {
         layout.align
     }
-    #[cfg(not(forge_rustc_1_102))]
+    #[cfg(not(forge_rustc_1_101))]
     {
         *layout.align
     }
@@ -425,6 +425,16 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Some(llvm) = &self.llvm {
             return llvm.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(session) = incr_comp_session {
+            // The `-working` directory rustc finalizes. Before 1.100 it is
+            // also where the previous session's files were linked.
+            #[cfg(forge_rustc_1_100)]
+            let working = &session.new_session_directory;
+            #[cfg(not(forge_rustc_1_100))]
+            let working = &session.session_directory;
+            unit_report::incremental(working);
+        }
         let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
@@ -454,7 +464,13 @@ impl CodegenBackend for ForgeCodegenBackend {
             return llvm.link(sess, compiled_modules, crate_info, metadata, outputs);
         }
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
-        hide_rust_symbols_of_executable(sess, &mut crate_info);
+        #[cfg(feature = "backend")]
+        let apple_ld = apple_ld_executable(sess, &crate_info);
+        #[cfg(not(feature = "backend"))]
+        let apple_ld = false;
+        if apple_ld {
+            hide_rust_symbols_of_executable(sess, &mut crate_info);
+        }
         let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
         if let Err(e) = lto::relink_upstream_objects(sess, &mut crate_info) {
             sess.dcx().fatal(e);
@@ -463,7 +479,11 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => compiled_modules.modules.extend(more),
             Err(e) => sess.dcx().fatal(e),
         }
-        let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
+        let strip_list = if apple_ld {
+            strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs)
+        } else {
+            None
+        };
         #[cfg(forge_sectioned_std)]
         let _sectioned = windows_std_archive(sess, &mut crate_info);
         let wasm_outputs = wasm_shrink_targets(sess, &crate_info, outputs);
@@ -687,6 +707,22 @@ fn windows_std_archive(sess: &Session, info: &mut CrateInfo) -> Option<impl Drop
     Some(dir)
 }
 
+/// Limit both symbol-table optimizations to Apple's linker. Ask rustc to
+/// resolve the target defaults, `-C linker`, linker flavor and LLD feature
+/// before checking the driver and its arguments.
+#[cfg(feature = "backend")]
+fn apple_ld_executable(sess: &Session, info: &CrateInfo) -> bool {
+    use rustc_target::spec::{LinkerFlavor, Lld};
+
+    if !sess.target.is_like_darwin || info.crate_types != [CrateType::Executable] {
+        return false;
+    }
+    let (linker, flavor) = rustc_codegen_ssa::back::link::linker_and_flavor(sess);
+    let args = sess.opts.unstable_opts.pre_link_args.iter().chain(&sess.opts.cg.link_args);
+    matches!(flavor, LinkerFlavor::Darwin(_, Lld::No))
+        && forge::uses_apple_ld(cfg!(target_os = "macos"), &linker, args.map(String::as_str))
+}
+
 /// Symbols the symbol table of an executable does not need; the linker is
 /// given a strip list for them (`-non_global_symbols_strip_list`, names
 /// and wildcard patterns):
@@ -709,12 +745,7 @@ fn strip_local_labels(
     compiled_modules: &CompiledModules,
     outputs: &OutputFilenames,
 ) -> Option<std::path::PathBuf> {
-    if !sess.target.is_like_darwin
-        || crate_info.crate_types.is_empty()
-        || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
-        || env_flag("FORGE_KEEP_LOCAL_LABELS")
-        || sess.opts.cg.link_args.iter().any(|a| a.contains("strip_list"))
-    {
+    if env_flag("FORGE_KEEP_LOCAL_LABELS") || sess.opts.cg.link_args.iter().any(|a| a.contains("strip_list")) {
         return None;
     }
     let path = outputs.with_extension("forge-strip-list");
@@ -915,12 +946,7 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
 /// symbols, so backtraces still name them. Unmangled names (`main`,
 /// `#[no_mangle]`, C and C++ symbols) stay exported.
 fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
-    if !sess.target.is_like_darwin
-        || crate_info.crate_types.is_empty()
-        || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
-        || sess.opts.unstable_opts.export_executable_symbols
-        || env_flag("FORGE_EXPORT_RUST_SYMBOLS")
-    {
+    if sess.opts.unstable_opts.export_executable_symbols || env_flag("FORGE_EXPORT_RUST_SYMBOLS") {
         return;
     }
     // Whoever passes export options of their own decides.
@@ -3743,6 +3769,46 @@ fn main() {
                     String::from_utf8_lossy(&run.stderr)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn black_box_large_value_uses_one_stack_slot() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rust/black_box_large.rs");
+        let dir = test_temp_dir("black-box-large");
+        let bin = exe_path(&dir.0, "deep");
+        for opt in ["1", "2", "3", "s"] {
+            let out = std::process::Command::new(&rustc)
+                .env("FORGE_NO_LLVM_FALLBACK", "1")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("--edition=2024")
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "rustc -O{opt}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(
+                run.status.success(),
+                "-O{opt}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                "3240",
+                "-O{opt}"
+            );
         }
     }
 

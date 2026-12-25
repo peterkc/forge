@@ -8,6 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(target_os = "macos")]
+mod common;
+
 const FILES: &[(&str, &str)] = &[
     ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
     ("crates/base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -61,6 +64,26 @@ impl Sandbox {
     fn checkout(&self, name: &str) -> PathBuf {
         let root = self.0.join(name);
         for (file, text) in FILES {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    #[cfg(target_os = "macos")]
+    fn proc_macro_checkout(&self, name: &str, more: &str) -> PathBuf {
+        let root = self.0.join(name);
+        let mac = format!("#[proc_macro]\npub fn seven(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"7\".parse().unwrap() }}\n{more}");
+        for (file, text) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\", \"mac\"]\nresolver = \"2\"\n"),
+            ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+            ("mac/src/lib.rs", &mac),
+            ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n"),
+            ("dep/src/lib.rs", "pub fn number() -> u32 { mac::seven!() }\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n"),
+            ("app/src/main.rs", "fn main() { println!(\"{}\", dep::number()); }\n"),
+        ] {
             let path = root.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
@@ -771,27 +794,9 @@ fn debug_info_names_the_workspace_not_the_checkout() {
 #[cfg(target_os = "macos")]
 fn a_proc_macro_with_debug_info_is_stored_and_so_are_its_dependents() {
     let sandbox = Sandbox::new("debug-proc-macro");
-    let checkout = |name: &str, more: &str| {
-        let root = sandbox.0.join(name);
-        let mac = format!("#[proc_macro]\npub fn seven(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"7\".parse().unwrap() }}\n{more}");
-        for (file, text) in [
-            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\", \"mac\"]\nresolver = \"2\"\n"),
-            ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
-            ("mac/src/lib.rs", &mac),
-            ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n"),
-            ("dep/src/lib.rs", "pub fn number() -> u32 { mac::seven!() }\n"),
-            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n"),
-            ("app/src/main.rs", "fn main() { println!(\"{}\", dep::number()); }\n"),
-        ] {
-            let path = root.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        }
-        root
-    };
     let stored = |names: &[&str]| names.iter().map(|n| (n.to_string(), "stored".to_string())).collect::<Vec<_>>();
     let all = ["app", "dep", "mac"];
-    let a = checkout("first", "");
+    let a = sandbox.proc_macro_checkout("first", "");
     assert_eq!(sandbox.build(&a, &["build"], &[]), (set(&[]), stored(&all)));
     // It still has a debug map, from the workspace root.
     let dylib = fs::read(find_dylib(&a.join("target/debug"), "mac").unwrap()).unwrap();
@@ -802,7 +807,7 @@ fn a_proc_macro_with_debug_info_is_stored_and_so_are_its_dependents() {
     // After a clean, and in another checkout: nothing to compile.
     fs::remove_dir_all(a.join("target")).unwrap();
     assert_eq!(sandbox.build(&a, &["build"], &[]), (set(&all), vec![]));
-    let b = checkout("second", "");
+    let b = sandbox.proc_macro_checkout("second", "");
     assert_eq!(sandbox.build(&b, &["build"], &[]), (set(&all), vec![]));
     assert_eq!(run(&b.join("target/debug/app")), "7");
     // Another directory in the workspace gives the objects other names: it
@@ -819,11 +824,76 @@ fn a_proc_macro_with_debug_info_is_stored_and_so_are_its_dependents() {
 
     // One whose code names the target directory is still refused.
     let target = real.join("third/target");
-    let c = checkout("third", &format!("#[proc_macro]\npub fn at(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ {:?}.parse().unwrap() }}\n", target.to_str().unwrap()));
+    let c = sandbox.proc_macro_checkout("third", &format!("#[proc_macro]\npub fn at(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ {:?}.parse().unwrap() }}\n", target.to_str().unwrap()));
     for _ in 0..2 {
         let (hits, misses) = sandbox.build(&c, &["build"], &[]);
         assert!(!hits.contains("mac") && misses.contains(&("mac".into(), "output embeds the target directory".into())), "{hits:?} {misses:?}");
         fs::remove_dir_all(c.join("target")).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_c_drivers_share_proc_macros_across_checkouts() {
+    let libdir = Command::new("rustc").args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir.status.success());
+    let libdir = PathBuf::from(String::from_utf8(libdir.stdout).unwrap().trim());
+    let lld = libdir.parent().unwrap().join("bin/gcc-ld/ld64.lld");
+    for (name, extra) in [("clang", format!("\x1f-Clink-arg=-fuse-ld={}", lld.display())), ("clang-21", String::new())] {
+        let sandbox = Sandbox::new(name);
+        let a = sandbox.proc_macro_checkout("first", "");
+        let b = sandbox.proc_macro_checkout("second-checkout", "");
+        let driver = sandbox.0.join(name);
+        common::write_executable(&driver, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> link-args\nexec /usr/bin/clang \"$@\"\n");
+        let flags = format!("-Clinker={}{extra}", driver.display());
+        let env = [("CARGO_ENCODED_RUSTFLAGS", flags.as_str())];
+        for (profile, dir) in [("dev", "debug"), ("release", "release")] {
+            let args = ["build", "--profile", profile];
+            sandbox.build(&a, &args, &env);
+            assert_eq!(sandbox.build(&b, &args, &env), (set(&["mac", "dep", "app"]), vec![]), "{name} {profile}");
+            assert_eq!(run(&b.join("target").join(dir).join("app")), "7");
+        }
+        let args = fs::read_to_string(a.join("link-args")).unwrap();
+        assert!(args.lines().any(|arg| arg.starts_with("-Wl,-install_name,@rpath/libmac-")), "{name}");
+        assert!(args.lines().any(|arg| arg == "-Wl,-S"), "{name}");
+        assert!(args.lines().any(|arg| arg == "-Wl,-oso_prefix,."), "{name}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_direct_linkers_handle_build_scripts_and_proc_macros() {
+    for linker in ["rust-lld", "ld"] {
+        let sandbox = Sandbox::new(linker);
+        let ws = sandbox.proc_macro_checkout("direct", "");
+        fs::write(ws.join("app/build.rs"), "fn main() {}\n").unwrap();
+        sandbox.build(&ws, &["build", "--release"], &[("RUSTFLAGS", &format!("-Clinker={linker}"))]);
+        assert_eq!(run(&ws.join("target/release/app")), "7");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires FORGE_BACKEND, Zig, cargo-zigbuild and both Darwin targets runnable"]
+fn macos_zig_drivers_link_both_architectures() {
+    assert!(std::env::var_os("FORGE_BACKEND").is_some());
+    for arch in ["aarch64", "x86_64"] {
+        let target = format!("{arch}-apple-darwin");
+        for command in ["zigbuild", "build"] {
+            let sandbox = Sandbox::new(&format!("{command}-{arch}"));
+            let ws = sandbox.proc_macro_checkout("zig", "");
+            let wrapper = sandbox.0.join("zig-cc");
+            let key = format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_"));
+            let mut env = Vec::new();
+            if command == "build" {
+                common::write_executable(&wrapper, &format!("#!/bin/sh\nexec zig cc -target {arch}-macos \"$@\"\n"));
+                env.push((key.as_str(), wrapper.to_str().unwrap()));
+            }
+            for (profile, dir) in [("dev", "debug"), ("release", "release")] {
+                sandbox.build(&ws, &[command, "--target", &target, "--profile", profile], &env);
+                assert_eq!(run(&ws.join("target").join(&target).join(dir).join("app")), "7");
+            }
+        }
     }
 }
 
@@ -1420,6 +1490,178 @@ fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_ru
     assert!(collect_store_manifests(&store_root).is_empty(), "{label}: expected 0 manifests after gc --max-size 0");
     assert!(collect_store_incr_records(&store_root).is_empty(), "{label}: expected 0 v2/incr records after gc --max-size 0");
     assert!(collect_store_incr_packs(&store_root).is_empty(), "{label}: expected 0 v2/incr-packs files after gc --max-size 0");
+}
+
+#[test]
+#[cfg(unix)]
+fn automatic_chunks_repair_and_restore_across_checkouts() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    if !portable_sessions_available() || std::env::var_os("FORGE_BACKEND").is_some() {
+        return;
+    }
+    let sandbox = Sandbox::new("repair-incremental");
+    let store = sandbox.0.join("home/store");
+    let edit = |root: &Path, revision: u8| {
+        fs::write(
+            root.join("crates/big/src/a.rs"),
+            format!("#[inline(never)] pub fn fa(x: u32) -> u32 {{ x + {revision} }}\n"),
+        )
+        .unwrap();
+    };
+    // Keep one large object stable across revisions. Its blocks are all
+    // different, so only blocks already in the store favor sharing.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let data: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(1 << 20)
+    .flatten()
+    .collect();
+    let checkout = |name: &str, revision| {
+        let root = sandbox.0.join(name);
+        write_multi_mod(&root);
+        fs::write(root.join("crates/big/src/data.bin"), &data).unwrap();
+        fs::write(
+            root.join("crates/big/src/b.rs"),
+            "#[used]\npub static DATA: [u8; 8 << 20] = *include_bytes!(\"data.bin\");\n",
+        )
+        .unwrap();
+        edit(&root, revision);
+        root
+    };
+    let build = |root: &Path| {
+        let out = sandbox.forge(root, &["build", "-p", "big"], &[]);
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        assert!(!log.contains("completely ignoring cache"), "{log}");
+        log
+    };
+    let block_ids = |record: &str| -> BTreeSet<String> {
+        record
+            .lines()
+            .filter_map(|line| line.strip_prefix("chunk\t"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let block_path = |id: &str| {
+        store
+            .join("v2/incr-packs")
+            .join(&id[..2])
+            .join(format!("{id}.chunk"))
+    };
+    // The block where the data ends and other content begins can differ
+    // between builds. So a revision need not have every block of the earlier
+    // ones. Follow each revision's own list.
+    let mut revisions: Vec<BTreeSet<String>> = Vec::new();
+    // Damaged blocks and their original frames.
+    let mut damaged = BTreeMap::new();
+    for revision in 1..=3 {
+        let root = checkout(&format!("cold-{revision}"), revision);
+        let log = build(&root);
+        assert_eq!(pack_fates(&log), [("big".into(), "stored".into())], "{log}");
+        let records = collect_store_incr_records(&store);
+        assert_eq!(records.len(), usize::from(revision), "{log}");
+        assert!(
+            records.iter().all(|r| r.starts_with("forge-incr\t3\n")),
+            "{log}"
+        );
+        let added = records
+            .iter()
+            .map(|r| block_ids(r))
+            .find(|ids| !revisions.contains(ids))
+            .unwrap();
+        revisions.push(added);
+        if revision == 2 {
+            // Only copies of the data have blocks this large once compressed.
+            for id in revisions[0].intersection(&revisions[1]) {
+                let frame = fs::read(block_path(id)).unwrap();
+                if frame.len() > 1 << 20 {
+                    fs::write(block_path(id), []).unwrap();
+                    damaged.insert(id.clone(), frame);
+                }
+            }
+            assert!(damaged.len() >= 6, "{:?}", damaged.keys());
+        }
+    }
+    // The third revision repaired exactly the damaged blocks it contains.
+    let mut repaired = Vec::new();
+    for (id, frame) in &damaged {
+        let block = block_path(id);
+        let now = fs::read(&block).unwrap();
+        if revisions[2].contains(id) {
+            assert!(now == *frame, "{id} is not repaired");
+            repaired.push(block);
+        } else {
+            assert!(now.is_empty(), "{id} changed");
+            // Nothing could repair it. The first revision still needs it.
+            fs::write(&block, frame).unwrap();
+        }
+    }
+    assert!(repaired.len() >= 6, "{repaired:?}");
+
+    // Both the original record and a later revision must still warm a
+    // different checkout on the first edit, without running store verify.
+    for revision in [1, 3] {
+        let root = checkout(&format!("hit-{revision}"), revision);
+        let log = build(&root);
+        assert!(log.contains("forge:   hit big "), "{log}");
+        let incr = root.join("target/debug/incremental");
+        assert_eq!(pending_ptrs_under(&incr).len(), 1, "{log}");
+        edit(&root, revision + 10);
+        let log = build(&root);
+        assert_eq!(
+            pack_fates(&log),
+            [("big".into(), "restored".into())],
+            "{log}"
+        );
+        assert!(pending_ptrs_under(&incr).is_empty());
+        assert_eq!(finalized_sessions_under(&incr).len(), 1);
+    }
+
+    // A block nobody may read stays as it is. New revisions use solid packs
+    // and still warm another checkout. Take a block with nothing but the
+    // data, since one at its edge can be absent from a later revision.
+    let blocked = repaired
+        .iter()
+        .find(|block| {
+            let raw = zstd::stream::decode_all(fs::read(block).unwrap().as_slice()).unwrap();
+            data.windows(16)
+                .position(|w| w == &raw[..16])
+                .is_some_and(|at| data[at..].starts_with(&raw))
+        })
+        .unwrap();
+    fs::set_permissions(blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(blocked).is_ok() {
+        return; // root
+    }
+    let known = collect_store_incr_records(&store).len();
+    for revision in [21, 22] {
+        let log = build(&checkout(&format!("cold-{revision}"), revision));
+        assert_eq!(pack_fates(&log), [("big".into(), "stored".into())], "{log}");
+    }
+    let records = collect_store_incr_records(&store);
+    assert_eq!(records.len(), known + 2);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.starts_with("forge-incr\t2\n"))
+            .count(),
+        2
+    );
+    assert_eq!(blocked.metadata().unwrap().permissions().mode() & 0o777, 0);
+    let root = checkout("hit-22", 22);
+    build(&root);
+    edit(&root, 32);
+    let log = build(&root);
+    assert_eq!(
+        pack_fates(&log),
+        [("big".into(), "restored".into())],
+        "{log}"
+    );
 }
 
 #[test]

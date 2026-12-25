@@ -36,11 +36,11 @@ Prebuilt for macOS on Apple Silicon and Linux (glibc) on x86-64 and arm64:
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
 ```
 
-The script downloads the release archive and `SHA256SUMS.txt`, checks the archive's SHA-256 (it stops on a mismatch), unpacks `forge` and the prebuilt backends (`1.100.1` and `1.99.1` stable, plus `nightly-2026-11-13`) into `~/.forge`, installs Rust `1.100.1` with rustup, runs `forge setup`, and prints the `PATH` line to add.
+The script downloads the release archive and `SHA256SUMS.txt`, checks the archive's SHA-256 (it stops on a mismatch), unpacks `forge` and the prebuilt backends (`1.101.0`, `1.100.1` and `1.99.1` stable, plus `nightly-2026-11-13`) into `~/.forge`, installs Rust `1.101.0` with rustup, runs `forge setup`, and prints the `PATH` line to add.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --version v0.1.0   # a pinned release
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --nightly          # built from main every day
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s -- --nightly          # latest nightly from main
 ```
 
 `FORGE_VERSION` (`v0.1.0`, `latest`, `nightly`), `FORGE_HOME` (default `~/.forge`) and `FORGE_REPO` do the same from the environment. Later:
@@ -69,7 +69,7 @@ forge setup    # downloads this release's backend, checks its signature and SHA-
 forge doctor
 ```
 
-`forge setup` uses a plugin it finds first (next to `forge`, in the release's `backend/` directory, or already in `~/.forge`), and downloads one only when there is none. The download is the release archive `install.sh` uses, for the exact release `forge` was built from. Before installing anything, `forge setup` checks the release's OpenSSH signature of `SHA256SUMS.txt` against [`keys/allowed_signers`](keys/allowed_signers) and the archive's SHA-256, then installs the prebuilt backends into `~/.forge/backend` and Rust `1.100.1` with rustup if it is missing. It leaves the `forge` your tool manager installed in place (`~/.forge/bin` only gets a copy, which need not be on `PATH`). After the tool manager upgrades `forge`, run `forge setup --download` to replace the installed backend with the new release's. `--no-download` (or `FORGE_OFFLINE=1`) turns downloads off, and `--backend PATH` installs a plugin you built. To install `forge` and its backend in one step, use `install.sh` above.
+`forge setup` uses a plugin it finds first (next to `forge`, in the release's `backend/` directory, or already in `~/.forge`), and downloads one only when there is none. The download is the release archive `install.sh` uses, for the exact release `forge` was built from. Before installing anything, `forge setup` checks the release's OpenSSH signature of `SHA256SUMS.txt` against [`keys/allowed_signers`](keys/allowed_signers) and the archive's SHA-256, then installs the prebuilt backends into `~/.forge/backend` and Rust `1.101.0` with rustup if it is missing. It leaves the `forge` your tool manager installed in place (`~/.forge/bin` only gets a copy, which need not be on `PATH`). After the tool manager upgrades `forge`, run `forge setup --download` to replace the installed backend with the new release's. `--no-download` (or `FORGE_OFFLINE=1`) turns downloads off, and `--backend PATH` installs a plugin you built. To install `forge` and its backend in one step, use `install.sh` above.
 
 ### Windows
 
@@ -83,11 +83,11 @@ wsl -e sh -c "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubuserconten
 
 ```powershell
 irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -Version v0.1.10   # or -Nightly when a nightly release publishes a Windows asset
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1))) -Version v0.1.10   # or -Nightly for the latest nightly build
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 ```
 
-`install.ps1` does what `install.sh` does, with Windows' own `curl.exe` and `tar.exe`: it checks the archive's SHA-256, unpacks `forge.exe` and the prebuilt backends into `%USERPROFILE%\.forge`, installs Rust `1.100.1` with rustup, runs `forge setup`, and prints the `PATH` command. It replaces a `forge.exe` that is running by renaming it aside first. `forge self-update` on Windows is supported starting with the next release after `v0.1.10` (re-run `install.ps1` to upgrade `v0.1.10`), and `-Nightly` works only when a `nightly` release publishes a Windows asset.
+`install.ps1` does what `install.sh` does, with Windows' own `curl.exe` and `tar.exe`: it checks the archive's SHA-256, unpacks `forge.exe` and the prebuilt backends into `%USERPROFILE%\.forge`, installs Rust `1.101.0` with rustup, runs `forge setup`, and prints the `PATH` command. It replaces a `forge.exe` that is running by renaming it aside first. `forge self-update` on Windows is supported starting with the next release after `v0.1.10` (re-run `install.ps1` to upgrade `v0.1.10`), and `-Nightly` requires a nightly with a Windows archive.
 
 **Native Windows x64 MSVC (experimental, from source):** with rustup's default `x86_64-pc-windows-msvc` toolchain and the Visual Studio C++ build tools, nothing else to install. From PowerShell:
 
@@ -119,7 +119,7 @@ Keep `$env:FORGE_EXPERIMENTAL_WINDOWS = '1'` set when invoking `forge` on a Wind
 
 ### From source
 
-`rust-toolchain.toml` pins `nightly-2026-11-13` for developing Forge itself. Prebuilt releases also ship plugins for stable Rust `1.100.1` and `1.99.1` (build either locally with `RUSTC_BOOTSTRAP=1 cargo +<version> build --release -p rustc_codegen_forge --target-dir target-stable` and register it with `forge setup --backend target-stable/release/librustc_codegen_forge.{dylib,so}`).
+`rust-toolchain.toml` pins `nightly-2026-11-13` for developing Forge itself. Prebuilt releases also ship plugins for stable Rust `1.101.0`, `1.100.1` and `1.99.1` (build any of them locally with `RUSTC_BOOTSTRAP=1 cargo +<version> build --release -p rustc_codegen_forge --target-dir target-stable` and register it with `forge setup --backend target-stable/release/librustc_codegen_forge.{dylib,so}`).
 
 ```sh
 git clone https://github.com/0xtlt/forge.git && cd forge
@@ -214,6 +214,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [`forge unused`](docs/cli.md#forge-unused) / [`outdated`](docs/cli.md#forge-outdated) | Finds unused dependencies and newer releases on crates.io | `cargo-machete`, `cargo-outdated` |
 | [`forge dist`](docs/cli.md#forge-dist) / [`cross`](docs/cli.md#forge-cross) | Builds reproducible release archives with `SHA256SUMS` for many targets in one command | `cargo-dist`, `cross` |
 | [`forge store`](docs/cli.md#forge-store) `verify` / `gc` / `s3 check` | Rehashes and quarantines damaged store entries, prunes old ones, and checks S3 remote cache connectivity | `sccache` |
+| [`forge cache doctor`](docs/cli.md#forge-cache-doctor) | Reports workspace incremental storage and previews optional local budgets on Linux and macOS | — |
 | [`forge du`](docs/cli.md#forge-du) | Shows how much disk space a `target/` really uses, counting shared clones once | — |
 | [`forge doctor`](docs/cli.md#forge-doctor) | Checks the installation and says how to fix each problem | — |
 
@@ -237,7 +238,7 @@ Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) an
 
 ## Status
 
-Forge ships prebuilt backends for **stable Rust (`1.100.1` and `1.99.1`)** and **nightly (`nightly-2026-11-13`)** and picks the matching plugin automatically for the active toolchain (selecting `1.100.1` when `rustup`'s default is `stable` and there is no `rust-toolchain.toml`; projects pinned to `1.99.1` or `nightly-2026-11-13` via `rust-toolchain.toml`, `RUSTUP_TOOLCHAIN`, or `forge +<toolchain>` automatically load their matching plugin). On stable toolchains (`1.100.1`, `1.99.1`), `RUSTC_BOOTSTRAP=1` is scoped strictly to the wrapped `rustc`/`rustdoc` invocations that load `-Zcodegen-backend=...` (plus Cargo's internal read-only `-Zunstable-options` config/`--unit-graph` queries when needed) — it is never exposed to the main Cargo build, `build.rs`, user proc-macros, LLVM-fallback crates, or `rustc` probes. Stable builds are for stable Rust code: because `RUSTC_BOOTSTRAP=1` is set on Forge-compiled crates (and not on build scripts or LLVM-fallback crates), use `forge +nightly-2026-11-13` or a `rust-toolchain.toml` for crates that use `#![feature(...)]`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
+Forge ships prebuilt backends for **stable Rust (`1.101.0`, `1.100.1` and `1.99.1`)** and **nightly (`nightly-2026-11-13`)** and picks the matching plugin automatically for the active toolchain (selecting `1.101.0` when `rustup`'s default is `stable` and there is no `rust-toolchain.toml`; projects pinned to `1.100.1`, `1.99.1` or `nightly-2026-11-13` via `rust-toolchain.toml`, `RUSTUP_TOOLCHAIN`, or `forge +<toolchain>` automatically load their matching plugin). On stable toolchains (`1.101.0`, `1.100.1`, `1.99.1`), `RUSTC_BOOTSTRAP=1` is scoped strictly to the wrapped `rustc`/`rustdoc` invocations that load `-Zcodegen-backend=...` (plus Cargo's internal read-only `-Zunstable-options` config/`--unit-graph` queries when needed) — it is never exposed to the main Cargo build, `build.rs`, user proc-macros, LLVM-fallback crates, or `rustc` probes. Stable builds are for stable Rust code: because `RUSTC_BOOTSTRAP=1` is set on Forge-compiled crates (and not on build scripts or LLVM-fallback crates), use `forge +nightly-2026-11-13` or a `rust-toolchain.toml` for crates that use `#![feature(...)]`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
 
 To develop Forge itself, use the [mise](https://mise.jdx.dev/) tasks (`mise run dev`, `mise run test`, `mise run build` and `mise run clean`), or enter the Nix development shell with `nix develop`. Run the Nix test suite with `nix flake check`.
 

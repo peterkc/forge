@@ -99,6 +99,11 @@ V53cUfQz38sR8S2rs7bLoB
 -----END SSH SIGNATURE-----
 ";
 
+fn publish_nightly_index(release: &Path, tag: &str) {
+    let index = serde_json::json!([{"tag_name": tag, "prerelease": true, "draft": false}]);
+    fs::write(release.join("releases?per_page=100&page=1"), index.to_string()).unwrap();
+}
+
 /// The release archive of `tag` in `release`, with `plugin` as its backend
 /// and `manifest`, and the `SHA256SUMS.txt` that lists it.
 fn publish(release: &Path, tag: &str, plugin: &str, manifest: &str) -> String {
@@ -108,6 +113,9 @@ fn publish(release: &Path, tag: &str, plugin: &str, manifest: &str) -> String {
     fs::write(tree.join("bin/forge"), "").unwrap();
     fs::write(tree.join("backend").join(PLUGIN), plugin).unwrap();
     fs::write(tree.join("manifest.json"), manifest).unwrap();
+    if tag.starts_with("nightly") {
+        publish_nightly_index(release, tag);
+    }
     let asset = format!("forge-{tag}-{HOST}.tar.gz");
     let packed = Command::new("tar").arg("-czf").arg(release.join(&asset)).arg("-C").arg(&tree).args(["bin", "backend", "manifest.json"]).status().unwrap();
     assert!(packed.success());
@@ -124,6 +132,26 @@ fn download_left(home: &Path) -> bool {
     fs::read_dir(home).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("forge-setup-download-")))
 }
 
+#[test]
+#[cfg(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))]
+fn nightly_update_check_resolves_the_channel_and_keeps_the_update_command_on_it() {
+    let f = Fixture::new("nightly-check");
+    let release = f.mirror();
+    let tag = "nightly-2026-12-19-abc123";
+    publish_nightly_index(&release, tag);
+    fs::write(release.join("manifest.json"), r#"{"git_sha":"0123456789abcdef"}"#).unwrap();
+    let out = f.forge(&["self-update", "--nightly", "--check"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains(&format!("available  {tag} (0123456789ab)")), "{}", out.stdout);
+    assert!(out.stdout.contains("self-update --nightly"), "{}", out.stdout);
+    assert_eq!(f.downloads(), ["releases?per_page=100&page=1", "manifest.json"]);
+
+    let out = f.forge(&["self-update", "--version", tag, "--check"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains(&format!("self-update --version {tag}")), "{}", out.stdout);
+    assert_eq!(f.downloads().len(), 2);
+}
+
 /// A Forge install with no plugin (a tool manager installs `forge` alone):
 /// `forge setup` downloads the backend of a release, checks it, and installs
 /// it as it would one next to `forge`. Then it has one, and downloads nothing.
@@ -132,14 +160,14 @@ fn download_left(home: &Path) -> bool {
 fn setup_without_a_plugin_downloads_the_backend_of_a_release() {
     let f = Fixture::new("download");
     let release = f.mirror();
-    // This forge is a build from source: the nightly is asked for, the one
-    // release a test can publish (the others are signed).
+    // Resolve the channel and download the unsigned archive by its dated tag.
+    let tag = "nightly-2026-12-19-abc123";
     let plugin = stand_in("0011223344556677", "nightly plugin");
-    let manifest = format!("{{\"version\":\"nightly\",\"rustc_toolchain\":\"{PINNED}\"}}");
-    let asset = publish(&release, "nightly", &plugin, &manifest);
+    let manifest = format!("{{\"version\":\"{tag}\",\"rustc_toolchain\":\"{PINNED}\"}}");
+    let asset = publish(&release, tag, &plugin, &manifest);
     let out = f.forge(&["setup", "--version", "nightly"], &[]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(f.downloads(), ["SHA256SUMS.txt", asset.as_str()]);
+    assert_eq!(f.downloads(), ["releases?per_page=100&page=1", "SHA256SUMS.txt", asset.as_str()]);
     assert!(out.stdout.contains(&format!("release    {asset} (SHA-256 checked; nightly releases are not signed)\n")), "{}", out.stdout);
     assert_eq!(fs::read_to_string(f.home().join("backend").join(PLUGIN)).unwrap(), plugin);
     assert!(fs::read_to_string(f.marker()).unwrap().ends_with(&format!("toolchain: {PINNED}\n")));
@@ -160,13 +188,13 @@ fn setup_without_a_plugin_downloads_the_backend_of_a_release() {
     assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
     assert!(!again.stdout.contains("release "), "{}", again.stdout);
     f.setup();
-    assert_eq!(f.downloads().len(), 2);
+    assert_eq!(f.downloads().len(), 3);
     // `--download` replaces what is installed.
     fs::write(f.home().join("backend").join(PLUGIN), stand_in("0011223344556677", "older")).unwrap();
     let out = f.forge(&["setup", "--version", "nightly", "--download"], &[]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(fs::read_to_string(f.home().join("backend").join(PLUGIN)).unwrap(), plugin);
-    assert_eq!(f.downloads().len(), 4);
+    assert_eq!(f.downloads().len(), 6);
 }
 
 /// A release whose signature or SHA-256 does not hold is not installed, and

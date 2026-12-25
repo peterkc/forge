@@ -2043,6 +2043,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut joins_inst_block = tables.joins_inst_block;
     joins_inst_block.clear();
     let mut joins = JoinCx { budget: 1024 + 4 * live, inst_block: joins_inst_block };
+    let mut region_budget = 1024 + 2 * live;
 
     let mut pending: Option<(Block, Option<usize>)> = Some((entry, None));
     loop {
@@ -2142,6 +2143,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                                 mem.extend(pmem.iter().filter(|m| m.readonly));
                             }
                             if let Some(alias) = &alias {
+                                if cx.level == crate::OptLevel::O3 && f.opt_size.level() == 0 {
+                                    preserve_region_load_facts(f, cx, alias, cfg, dt, b, pmem, &mut mem, &mut region_budget);
+                                }
                                 changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &mut clobbers, &mut clean);
                             }
                         }
@@ -3261,6 +3265,69 @@ fn slot_region_clean(
         stack.extend(cfg.preds(q).iter().copied());
     }
     true
+}
+
+/// Preserve dominating heap-field facts across a small join region whose
+/// writes are all proved disjoint. Unlike merge_loads this also covers a
+/// join with no load itself, where a dominated child reads the field.
+/// No speculative load, phi, or new memory access is introduced.
+#[allow(clippy::too_many_arguments)]
+fn preserve_region_load_facts(
+    f: &Function,
+    cx: &PassCtx,
+    alias: &AliasInfo,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &DomTree,
+    b: Block,
+    pmem: &[MemFact],
+    mem: &mut Vec<MemFact>,
+    budget: &mut usize,
+) {
+    if *budget == 0 || !pmem.iter().any(|m| !m.readonly && matches!(m.loc.base, Base::Val(_))) {
+        return;
+    }
+    let Some(d) = dt.idom(b) else { return };
+    let mut seen: SmallVec<[Block; 24]> = SmallVec::new();
+    let mut pending: SmallVec<[(Block, Block); 8]> = cfg.preds(b).iter().map(|&p| (p, b)).collect();
+    let mut effects: SmallVec<[(Block, Inst, Option<Loc>); 16]> = SmallVec::new();
+    while let Some((q, succ)) = pending.pop() {
+        if q == d || !dt.is_reachable(q) { continue; }
+        // Do not carry a fact from a previous dynamic iteration through a cycle.
+        if dt.rpo_index[q.index()] >= dt.rpo_index[succ.index()] { return; }
+        if seen.contains(&q) { continue; }
+        if seen.len() == 24 || !dt.dominates(d, q) { return; }
+        seen.push(q);
+        for &i in f.block_insts(q) {
+            let Some(left) = budget.checked_sub(1) else { return };
+            *budget = left;
+            let w = match *f.inst(i) {
+                InstData::Load { flags, .. } | InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => return,
+                InstData::Store { addr, value, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                InstData::MemOp { args: [dst, _, len], .. } => Some(loc(f, dst, 0, iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64))),
+                InstData::Call { .. } | InstData::CallIndirect { .. } => None,
+                InstData::Invoke { .. } | InstData::AtomicLoad { .. } | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } | InstData::Fence { .. }
+                | InstData::Lifetime { .. } => return,
+                ref i if !crate::fnattr::inst_clobbers(cx, i) => continue,
+                _ => return,
+            };
+            if effects.len() == 16 { return; }
+            effects.push((q, i, w));
+        }
+        pending.extend(cfg.preds(q).iter().map(|&p| (p, q)));
+    }
+    let mut added = 0;
+    for m in pmem.iter().rev() {
+        if added == 8 || mem.len() == MAX_MEM_FACTS { break; }
+        if m.readonly || !matches!(m.loc.base, Base::Val(_)) || mem.iter().any(|k| k.loc == m.loc) { continue; }
+        if effects.iter().all(|&(q, i, w)| match w {
+            Some(w) => !may_alias_at(alias, q, i, &w, &m.loc),
+            None => !alias.call_may_write(f, cx, i, &m.loc),
+        }) {
+            push_fact(mem, *m);
+            added += 1;
+        }
+    }
 }
 
 const CLOBBERS_UNKNOWN: u8 = 0;
@@ -5259,6 +5326,86 @@ block0(c: i64, x: i64, y: i64):
     const JOIN_CASES: [[i64; 3]; 6] = [[0, 7, 0], [1, 7, 0], [0, 9, 8], [1, 9, 8], [2, -3, 16], [3, 5, 8]];
 
     #[test]
+    fn dominating_load_kept_through_nested_join_to_child_only_if_disjoint() {
+        for (left, loads) in [
+            ("store x, p+16", 1),
+            ("store x, p+8", 2),
+            ("store x, q", 2),
+            ("store x, p+16\n  fence seqcst", 2),
+            ("store x, p+16\n  atomic_store seqcst x, p", 2),
+            ("store x, p+16\n  a = atomic_load.i64 acquire p", 2),
+            ("store volatile x, p+16", 2),
+            ("store x, p+16\n  a = load.i64 volatile p", 3),
+            ("call @clobber(p, x)", 2),
+        ] {
+            let body = format!(r#"
+func @clobber(i64, i64) local {{
+block0(p: i64, x: i64):
+  store x, p+8
+  return
+}}
+func @f(i64, i64, i64, i64) -> i64 local {{
+block0(p: i64, q: i64, c: i64, x: i64):
+  old = load.i64 p+8
+  one = iconst.i64 1
+  two = iconst.i64 2
+  k = band c, one
+  h = band c, two
+  brif k, block1, block5
+block1:
+  brif h, block2, block3
+block2:
+  {left}
+  jump block4
+block3:
+  store x, p+24
+  jump block4
+block4:
+  jump block6
+block5:
+  store x, p+16
+  jump block6
+block6:
+  same = icmp eq c, x
+  brif same, block7, block8
+block7:
+  return old
+block8:
+  new = load.i64 p+8
+  r = iadd old, new
+  return r
+}}
+"#);
+            assert_eq!(loads_after_cse(&body, &JOIN_CASES), loads, "{left}");
+        }
+    }
+
+    #[test]
+    fn dominating_load_not_reused_across_overwriting_backedge() {
+        let body = r#"
+func @f(i64, i64, i64, i64) -> i64 local {
+block0(p: i64, q: i64, c: i64, x: i64):
+  old = load.i64 p+8
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(c)
+block1(i: i64):
+  done = icmp eq i, zero
+  brif done, block3, block2
+block2:
+  cur = load.i64 p+8
+  sum = iadd old, cur
+  store sum, p+8
+  next = isub i, one
+  jump block1(next)
+block3:
+  return old
+}
+"#;
+        assert_eq!(loads_after_cse(body, &JOIN_CASES), 2);
+    }
+
+    #[test]
     fn join_load_takes_the_value_each_arm_leaves() {
         for (left, right, loads) in [
             // Both arms store the field.
@@ -7024,9 +7171,10 @@ block9:
     }
 
     #[test]
-    fn word_read_behind_proved_checks_becomes_one_load() {
+    fn word_read_behind_proved_checks_keeps_no_check() {
         // `if i < len && len - i >= 4 { u32::from_le_bytes([a[i], .., a[i + 3]]) }`,
-        // through the whole pipeline: the checks fold and the bytes join.
+        // through the whole pipeline: the checks fold. The bytes stay four
+        // loads, see `vecload::join_bytes`.
         let mut body = String::new();
         let mut cold = String::new();
         for j in 0..4 {
@@ -7086,8 +7234,8 @@ block0(i: i64, len: i64):
         let f = m.body(id).unwrap();
         let insts: Vec<InstData> = f.layout_insts().map(|(_, i)| *f.inst(i)).collect();
         assert!(!insts.iter().any(|d| matches!(d, InstData::Call { .. })), "{f}");
-        assert_eq!(insts.iter().filter(|d| matches!(d, InstData::Load { .. })).count(), 1, "{f}");
-        assert!(insts.iter().any(|d| matches!(d, InstData::Load { ty: Type::I32, .. })), "{f}");
+        assert_eq!(insts.iter().filter(|d| matches!(d, InstData::Load { .. })).count(), 4, "{f}");
+        assert!(!insts.iter().any(|d| matches!(d, InstData::Load { ty: Type::I32, .. })), "{f}");
         let drive = m.decls.func_by_name("drive").unwrap();
         let wrap = |k: u64| u64::MAX - k;
         for i in (0..10).chain((0..4).map(wrap)) {

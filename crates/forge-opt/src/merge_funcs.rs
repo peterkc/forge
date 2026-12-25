@@ -4,7 +4,8 @@
 //! keeping only bodies whose `opt_cap`, `opt_size`, `pre_opt` and argument
 //! facts agree while summing PGO counts into the representative, so duplicates
 //! are optimized and codegen'd once; `run_sized` merges them again after that
-//! pipeline, where those facts no longer block a match.
+//! pipeline, where those facts no longer block a match and the shared body
+//! keeps the argument facts all its members have.
 //! `FORGE_NO_ICF` turns both off. Direct-only duplicates can share an entry
 //! point. A body specialized on one callee can also be shared through
 //! wrappers that bind that callee to an extra pointer argument (on wasm32
@@ -178,6 +179,22 @@ fn same_pre_late_facts(f: &Function, g: &Function) -> bool {
         && f.ro_args == g.ro_args
         && f.noalias_args == g.noalias_args
         && f.deref_args == g.deref_args
+}
+
+/// Keeps in `f` only the argument facts `g` has too: a body the callers of
+/// both share may not rely on what only the callers of one promise. Later
+/// passes (`sret_promote`'s cleanup on wasm32) and the backends read them.
+fn keep_shared_arg_facts(f: &mut Function, g: &Function) {
+    let keep = |facts: &mut Vec<(u32, u32)>, other: &[(u32, u32)]| {
+        facts.retain_mut(|(arg, bytes)| {
+            let shared = other.iter().find(|o| o.0 == *arg);
+            *bytes = shared.map_or(0, |o| o.1.min(*bytes));
+            shared.is_some()
+        });
+    };
+    keep(&mut f.ro_args, &g.ro_args);
+    keep(&mut f.deref_args, &g.deref_args);
+    f.noalias_args.retain(|arg| g.noalias_args.contains(arg));
 }
 
 /// Deterministic DFS preorder of `f`'s blocks starting from `entry_block()`,
@@ -422,6 +439,7 @@ fn merge_pgo_counts(
                     .copied()
                     .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
                 rep.pgo_block_counts[rb] = add_pgo_block_count(a, b);
+                rep.blocks[rb].pgo_trust = rep.blocks[rb].pgo_trust.max(dup.blocks[db].pgo_trust);
             }
         }
         (true, false) => {
@@ -437,6 +455,7 @@ fn merge_pgo_counts(
                         .get(db)
                         .copied()
                         .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                    rep.blocks[rb].pgo_trust = dup.blocks[db].pgo_trust;
                 }
                 rep.pgo_block_counts = mapped;
             }
@@ -1278,6 +1297,8 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             // downgrade a speed-optimized peer before `pgo_split` / codegen.
             if !pre_late {
                 (rep_body.opt_cap, rep_body.opt_size) = crate::util::combine_opt_meta([&rep_body, dup_body]);
+                // (Before the late passes, members have the same facts.)
+                keep_shared_arg_facts(&mut rep_body, dup_body);
             }
             for k in 0..nb {
                 let c = dup_body.blocks[dup_block(k).index()].cold;
@@ -3877,6 +3898,124 @@ block0(x: i64):
         assert_eq!(Interpreter::new(&m).call("driver", &[Val::i64(10)]).unwrap(), before);
     }
 
+    /// Every pass and backend after the merge may rely on the facts of the
+    /// body it keeps, so they must hold for the callers of each member,
+    /// whichever one is kept.
+    #[test]
+    fn a_late_merge_keeps_only_the_argument_facts_all_members_share() {
+        let body = |name: &str, facts: &str| format!(r#"
+func @{name}(i64, i64, i64) -> i64 local {{
+{facts}
+block0(x: i64, y: i64, z: i64):
+  a = imul x, y
+  b = iadd a, z
+  return b
+}}
+"#);
+        let members = [
+            "  ro_args 0 16 1 8\n  deref_args 0 16 1 8 2 0\n  noalias_args 0 1 2",
+            "  ro_args 1 8 0 4\n  deref_args 2 24 1 8 0 4\n  noalias_args 2 0",
+            "  ro_args 0 8\n  deref_args 0 8 2 8\n  noalias_args 1 2",
+        ];
+        let sorted = |v: &[(u32, u32)]| {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v
+        };
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut src: String = order.iter().map(|&k| body(&format!("f{k}"), members[k])).collect();
+            src.push_str("func @driver(i64) -> i64 export {\nblock0(x: i64):\n  a = call @f0(x, x, x)\n  b = call @f1(a, x, x)\n  c = call @f2(b, x, x)\n  return c\n}\n");
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            merge_direct_duplicates_pre_late(&mut m);
+            assert_eq!(m.defined_funcs().count(), 4, "members with different facts merged before the late passes");
+            merge_direct_duplicates(&mut m);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let kept: Vec<_> = m.defined_funcs().filter(|(_, f)| f.name != "driver").map(|(_, f)| f).collect();
+            assert_eq!(kept.len(), 1, "{m}");
+            assert_eq!(sorted(&kept[0].ro_args), [(0, 4)], "{order:?}\n{m}");
+            // Zero bytes still says that the argument is never zero.
+            assert_eq!(sorted(&kept[0].deref_args), [(0, 4), (2, 0)], "{order:?}\n{m}");
+            assert_eq!(kept[0].noalias_args, [2], "{order:?}\n{m}");
+        }
+    }
+
+    /// `x != null && x == p`, with a first store to the result between the
+    /// two tests, for a `p` declared nonzero (`@by_ref`) and one that is not
+    /// (`@by_ptr`). The final merge shares one body. On wasm32,
+    /// `sret_promote` then removes the store and `cfg_simplify` runs again:
+    /// it must not drop the zero test, which `@by_ptr(0, 0)` needs.
+    #[test]
+    fn a_merged_body_keeps_the_zero_test_that_one_member_needs() {
+        let body = |name: &str, facts: &str| format!(r#"
+func @{name}(i32 sret, i32, i32) local noinline {{
+{facts}
+block0(out: i32, x: i32, p: i32):
+  brif x, block1, block2
+block1:
+  one = iconst.i32 1
+  store notrap aligned one, out
+  c = icmp eq x, p
+  brif c, block3, block2
+block2:
+  two = iconst.i32 2
+  store notrap aligned two, out
+  three = iconst.i32 3
+  store notrap aligned three, out+4
+  five = iconst.i32 5
+  store notrap aligned five, out+8
+  return
+block3:
+  zero = iconst.i32 0
+  store notrap aligned zero, out+4
+  store notrap aligned zero, out+8
+  return
+}}
+"#);
+        let by_ref = body("by_ref", "  ro_args 2 4\n  deref_args 0 12 2 4\n  noalias_args 0 2");
+        let by_ptr = body("by_ptr", "  deref_args 0 12\n  noalias_args 0");
+        let entry = |name: &str| format!(r#"
+func @call_{name}(i32, i32) -> i32 export {{
+  ss0 = slot 12 align 4
+block0(x: i32, p: i32):
+  out = stack_addr ss0
+  call @{name}(out, x, p)
+  tag = load.i32 notrap stack out
+  a = load.i32 notrap stack out+4
+  b = load.i32 notrap stack out+8
+  ten = iconst.i32 10
+  t = imul tag, ten
+  u = iadd t, a
+  v = imul u, ten
+  w = iadd v, b
+  return w
+}}
+"#);
+        for bodies in [[&by_ref, &by_ptr], [&by_ptr, &by_ref]] {
+            let src = format!("ptr32\n{}{}{}{}", bodies[0], bodies[1], entry("by_ref"), entry("by_ptr"));
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = forge_ir::parse::parse_module(&src).unwrap();
+                m.decls.whole_program = true;
+                crate::optimize_module(&mut m, level);
+                forge_ir::verify::verify_module(&m).unwrap();
+                let kept: Vec<_> = m.defined_funcs().filter(|(_, f)| f.name.starts_with("by_")).map(|(_, f)| f).collect();
+                assert_eq!(kept.len(), 1, "the two bodies no longer merge\n{m}");
+                assert_eq!(kept[0].sig.returns.len(), 3, "the result is no longer promoted\n{m}");
+                // (`@by_ref` is never called with a zero `p`.)
+                for (name, x, p, want) in [
+                    ("call_by_ptr", 0, 0, 235),
+                    ("call_by_ptr", 0, 64, 235),
+                    ("call_by_ptr", 64, 0, 235),
+                    ("call_by_ptr", 64, 64, 100),
+                    ("call_by_ref", 0, 64, 235),
+                    ("call_by_ref", 64, 64, 100),
+                ] {
+                    let got = Interpreter::new(&m).call(name, &[Val::i32(x), Val::i32(p)]).unwrap();
+                    assert_eq!(got, [Val::i32(want)], "{level:?}: {name}({x}, {p})\n{m}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn pre_late_respects_opt_size_and_post_late_merges_warm_opt_size_functions() {
         let mut ops = String::new();
@@ -5582,6 +5721,8 @@ block0(x: i64):
                 let fb = m.bodies[b.index()].as_mut().unwrap();
                 fb.pgo_entry_count = Some(300);
                 fb.pgo_block_counts = vec![300, 50, 250];
+                fb.blocks[2].pgo_trust = PgoTrust::Guess;
+                m.bodies[a.index()].as_mut().unwrap().blocks[1].pgo_trust = PgoTrust::Rounded;
             }
             let before = [0, 5, 9].map(|x| eval(&m, x));
             if pre_late {
@@ -5595,6 +5736,8 @@ block0(x: i64):
             let rep = m.body(surviving[0]).unwrap();
             assert_eq!(rep.pgo_entry_count, Some(1000), "pre_late={pre_late}");
             assert_eq!(rep.pgo_block_counts, vec![1000, 650, 350], "pre_late={pre_late}");
+            let trust: Vec<_> = rep.blocks.iter().map(|b| b.pgo_trust).collect();
+            assert_eq!(trust, [PgoTrust::Exact, PgoTrust::Rounded, PgoTrust::Guess], "pre_late={pre_late}");
             assert_eq!([0, 5, 9].map(|x| eval(&m, x)), before);
         }
 
@@ -5689,6 +5832,7 @@ block0(x: i64):
             crate::compact::compact(fb);
             fb.pgo_entry_count = Some(400);
             fb.pgo_block_counts = vec![400, 120, 280];
+            fb.blocks[1].pgo_trust = PgoTrust::Guess;
             merge_direct_duplicates_pre_late(&mut m);
             forge_ir::verify::verify_module(&m).unwrap();
             let rep_id = [a, b].into_iter().find(|&id| m.body(id).is_some()).unwrap();
@@ -5698,6 +5842,9 @@ block0(x: i64):
                 assert_eq!(rep.pgo_block_counts, vec![400, 120, 280]);
             } else {
                 assert_eq!(rep.pgo_block_counts, vec![400, 280, 120]);
+            }
+            for (b, &count) in rep.blocks.iter().zip(&rep.pgo_block_counts) {
+                assert_eq!(b.pgo_trust == PgoTrust::Guess, count == 120);
             }
         }
     }

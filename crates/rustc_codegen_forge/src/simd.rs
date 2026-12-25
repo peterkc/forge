@@ -150,7 +150,7 @@ fn const_int_operand(func: &forge_ir::Function, v: Value) -> Option<i64> {
 /// `const ALIGN: SimdAlign` generic argument (`0 = Unaligned`, `1 = Element`,
 /// `2 = Vector`). Never sets `NOTRAP`: masked-off lanes may point anywhere.
 fn simd_align_flags<'tcx>(args: crate::intrinsics::GenericArgs<'tcx>, idx: usize) -> MemFlags {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     if args.len() <= idx {
         return MemFlags::default();
@@ -198,7 +198,7 @@ fn const_operand_u128<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>) -
 fn shuffle_const_generic_indices<'tcx>(
     generic_args: crate::intrinsics::GenericArgs<'tcx>,
 ) -> Option<Vec<u32>> {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     let c = generic_args.get(2)?.as_const()?;
     let val = c.to_value();
@@ -482,9 +482,9 @@ pub(crate) fn v256_allowed() -> bool {
 /// Whether the current x86-64 function enables AVX (or a feature implying AVX).
 pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+        && fx.target_features().any(|f| {
             matches!(
-                f.as_str(),
+                f,
                 "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
             )
         })
@@ -493,15 +493,15 @@ pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// Whether the current x86-64 function enables AVX2 (or a feature implying AVX2).
 pub(crate) fn fn_has_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx2" | "avxvnni" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx2" | "avxvnni" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
         })
 }
 
 /// Whether the current x86-64 function enables VPCLMULQDQ, the 256-bit
 /// `VEX`-encoded carry-less multiply (the feature implies AVX, not AVX2).
 pub(crate) fn fn_has_vpclmulqdq(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    is_x86_64(fx) && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "vpclmulqdq")
+    is_x86_64(fx) && fx.target_features().any(|f| f == "vpclmulqdq")
 }
 
 /// Whether the current function may emit `Type::V256` IR instructions.
@@ -528,8 +528,8 @@ pub(crate) fn v512_allowed() -> bool {
 /// AVX-512 feature implies it).
 pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512vpopcntdq" | "avx512bf16")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512vpopcntdq" | "avx512bf16")
         })
 }
 
@@ -731,7 +731,7 @@ fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
 
 pub(crate) fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+        && fx.target_features().any(|f| f == feat)
 }
 
 /// AVX512CD may be requested explicitly for VPLZCNT while remaining out
@@ -778,7 +778,7 @@ pub(crate) fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     }) {
         return cli;
     }
-    fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+    fx.tcx.sess.internal_target_features.iter().any(|f| f.as_str() == feat)
 }
 
 fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -788,7 +788,7 @@ fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
 fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
         || fx.mcx.module.decls.wasm_simd()
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
+        || fx.target_features().any(|f| f == "simd128")
 }
 
 /// Whether the function may use relaxed SIMD: the crate's target features
@@ -796,7 +796,7 @@ fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// own `#[target_feature(enable = "relaxed-simd")]`.
 fn wasm_relaxed_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::RELAXED_SIMD)
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "relaxed-simd")
+        || fx.target_features().any(|f| f == "relaxed-simd")
 }
 
 fn wasm_supports_vbinary(op: BinaryOp, shape: VecShape) -> bool {
@@ -3174,6 +3174,13 @@ fn try_vector_intrinsic<'tcx>(
         }
         "simd_cast" | "simd_as" => {
             let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if is_aarch64(fx) && vt.shape == VecShape::F32x4 && vt.bytes == 8 && rt.shape == VecShape::F64x2 && rt.bytes == 16 {
+                let x = op(fx, 0);
+                let a = load_v(fx, x, vt);
+                let v = fx.lib_call("__forge_a64_raw_0e617800_Dn_v128v128", &[Type::V128], &[Type::V128], &[a])[0];
+                store_v(fx, ret, v, rt);
+                return true;
+            }
             if rt.count == vt.count
                 && !vt.shape.is_float()
                 && !rt.shape.is_float()
@@ -3395,7 +3402,7 @@ fn validate_simd_intrinsic<'tcx>(
     ret_ty: Ty<'tcx>,
     span: Span,
 ) -> bool {
-    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+    #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_101)))]
     use rustc_middle::ty::consts::ConstExt;
     use crate::intrinsics::emit_invalid_monomorphization as err;
     let n = name.as_str();
@@ -5352,6 +5359,30 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         _ => None,
     };
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.layout_of(fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx)));
+    // Scalar reciprocal estimates and refinement steps have distinct encodings
+    // from the vector forms. Preserve the hardware rounding and special cases.
+    if matches!(base, "frecpe" | "frsqrte" | "frecps" | "frsqrts") {
+        let (ty, suffix, size) = match scalar_ty(fx, ret.layout()) {
+            Some(Type::F32) => (Type::F32, "f32", 0u32),
+            Some(Type::F64) => (Type::F64, "f64", 1 << 22),
+            _ => return false,
+        };
+        let (word, fields, arity) = match base {
+            "frecpe" => (0x5EA1_D800, "Dn", 1),
+            "frsqrte" => (0x7EA1_D800, "Dn", 1),
+            "frecps" => (0x5E20_FC00, "Dnm", 2),
+            "frsqrts" => (0x5EA0_FC00, "Dnm", 2),
+            _ => unreachable!(),
+        };
+        if args.len() != arity || (0..arity).any(|i| scalar_ty(fx, arg_ty(fx, i)) != Some(ty)) {
+            return false;
+        }
+        let vals: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+        let name = format!("__forge_a64_raw_{:08x}_{fields}_{}", word | size, suffix.repeat(arity + 1));
+        let r = fx.lib_call(&name, &[ty, ty][..arity], &[ty], &vals)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return true;
+    }
     if base == "xar" {
         if !has_a64_feature(fx, "sha3")
             || args.len() != 3

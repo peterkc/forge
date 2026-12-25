@@ -144,6 +144,7 @@ fn rewrite_pre_inst(
         | MInst::Trap { .. } => return false,
         MInst::AluMem { mem, .. }
         | MInst::AluMemImm { mem, .. }
+        | MInst::BitMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }
         | MInst::ImulMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
@@ -589,6 +590,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::Trap { .. } => return false,
             MInst::AluMem { mem, .. }
             | MInst::AluMemImm { mem, .. }
+            | MInst::BitMemImm { mem, .. }
             | MInst::AluMemReg { mem, .. }
             | MInst::ImulMemImm { mem, .. }
             | MInst::CmpMemImm { mem, .. }
@@ -707,6 +709,7 @@ pub(super) fn plan(
                 | MInst::Ret { .. } => return None,
                 MInst::AluMem { mem, .. }
                 | MInst::AluMemImm { mem, .. }
+                | MInst::BitMemImm { mem, .. }
                 | MInst::AluMemReg { mem, .. }
                 | MInst::ImulMemImm { mem, .. }
                 | MInst::CmpMemImm { mem, .. }

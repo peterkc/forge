@@ -1047,7 +1047,7 @@ fn unroll_once(src: &str, lim: &crate::unroll::Limits) -> Module {
 /// The O3 limits without the call, nesting and cold rules (what
 /// `FORGE_UNROLL=legacy` gives).
 const UNROLL_LEGACY: crate::unroll::Limits =
-    crate::unroll::Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false };
+    crate::unroll::Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false, stack_cursor: false };
 
 /// Four trips over a body that calls `@use`: copies would repeat the call to
 /// save three loop tests. They are made when the whole unrolled loop is
@@ -2177,6 +2177,33 @@ block0(v0: i64):
     assert_eq!(count(&t, "vimul"), 1, "{t}");
     assert_has(&t, "vimul.i32x8 v1, v10");
     check_runs(src, &m, &[("f", vec![Val::i64(0x1234_5678_9abc_def1)]), ("f", vec![Val::i64(-3)])]);
+}
+
+#[test]
+fn large_memmove_becomes_a_copy_only_between_distinct_slots() {
+    let src = r#"
+func @shift(i8) -> i8 export {
+  ss0 = slot 128 align 1
+  ss1 = slot 129 align 1
+block0(x: i8):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  c = stack_addr ss1+1
+  n = iconst.i64 128
+  memset a, x, n
+  memmove b, a, n
+  memmove c, b, n
+  v = load.i8 b+128
+  return v
+}
+"#;
+    let m = passes(src, &["instcombine"]);
+    let t = text(&m, "shift");
+    assert_has(&t, "memcpy v2, v1, v4");
+    assert_has(&t, "memmove v3, v2, v4");
+    let runs = [("shift", vec![Val::i8(42)])];
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O2, &runs);
 }
 
 #[test]
@@ -17163,6 +17190,33 @@ block0:
     check_runs(src, &m, &[("f", vec![])]);
 }
 
+#[test]
+fn cloned_tls_addresses_fold_only_for_the_same_symbol() {
+    let src = r#"
+data @a local tls align 8 zero 8
+data @b local tls align 8 zero 8
+func @f(i8) -> i64 export {
+block0(c: i8):
+  brif c, block1, block2
+block1:
+  x = tls_addr @a
+  jump block3(x)
+block2:
+  y = tls_addr @b
+  jump block3(y)
+block3(p: i64):
+  v = load.i64 p
+  return v
+}
+"#;
+    for (input, expected) in [(src.to_owned(), 2), (src.replace("tls_addr @b", "tls_addr @a"), 1)] {
+        let m = passes(&input, &["cfg_simplify", "dce"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, "tls_addr"), expected, "{t}");
+        check_runs(&input, &m, &[("f", vec![Val::i8(0)]), ("f", vec![Val::i8(1)])]);
+    }
+}
+
 /// A thread-local lookup may lower to a runtime call, so LICM leaves it on
 /// the path that uses it rather than speculating it to the loop preheader.
 #[test]
@@ -17215,4 +17269,108 @@ fn alwaysinline_member_of_cycle_still_inlines() {
     let b = text(&m, "b");
     assert_not(&b, "call @a");
     assert_has(&b, "imul");
+}
+
+/// `if test(x, lo1) || test(x, lo2) { x | 1 } else { x + y }` on `ty`, each test
+/// written as `form` says, with the numbers counted from `lo` in it.
+fn two_ranges(ty: &str, forms: [usize; 2], los: [u64; 2], len: u64) -> String {
+    let mask = if ty == "i64" { u64::MAX } else { (1u64 << ty[1..].parse::<u32>().unwrap()) - 1 };
+    let test = |at: usize, form: usize, lo: u64, hit: &str, miss: &str| {
+        let [k, x, n, c] = [0, 1, 2, 3].map(|i| format!("v{at}{i}"));
+        let neg = lo.wrapping_neg() & mask;
+        let (count, cmp, swap) = match form {
+            0 => (format!("iadd v0, {k}"), format!("icmp ule {x}, {n}"), false),
+            1 => (format!("isub v0, {k}"), format!("icmp ugt {x}, {n}"), true),
+            2 => (format!("iadd {k}, v0"), format!("icmp uge {n}, {x}"), false),
+            _ => (format!("isub v0, {k}"), format!("icmp uge {x}, {n}"), true),
+        };
+        let from = if form == 1 || form == 3 { lo } else { neg };
+        let last = if form == 3 { len + 1 } else { len };
+        let (a, b) = if swap { (miss, hit) } else { (hit, miss) };
+        format!("  {k} = iconst.{ty} {from}\n  {x} = {count}\n  {n} = iconst.{ty} {last}\n  {c} = {cmp}\n  brif {c}, {a}, {b}\n")
+    };
+    format!(
+        "func @f({ty}, {ty}) -> {ty} export {{\nblock0(v0: {ty}, v1: {ty}):\n{}block1:\n{}block2(v2: {ty}):\n  v3 = iconst.{ty} 1\n  v4 = bor v0, v3\n  v5 = bxor v4, v2\n  return v5\nblock3:\n  v6 = iadd v0, v1\n  return v6\n}}\n",
+        test(1, forms[0], los[0], "block2(v1)", "block1"),
+        test(2, forms[1], los[1], "block2(v1)", "block3"),
+    )
+}
+
+/// Two ranges as far apart as a power of two that is more than their length
+/// are one test, whichever comes first and however they are written.
+#[test]
+fn ranges_a_power_of_two_apart_are_one_test() {
+    let u8s: Vec<(&str, Vec<Val>)> = (0..256u128).map(|x| ("f", vec![Val::new(forge_ir::Type::I8, x), Val::new(forge_ir::Type::I8, 77)])).collect();
+    for forms in [[0, 0], [1, 0], [0, 1], [2, 3], [3, 2], [1, 1]] {
+        for (los, len, one) in [
+            ([97, 65], 25, true),
+            ([65, 97], 25, true),
+            ([65, 97], 31, true),
+            ([0, 128], 127, true),
+            ([48, 56], 1, true),
+            ([20, 21], 0, true),
+            ([223, 239], 15, true),
+            // The ranges meet the end of the type, the length or the distance.
+            ([224, 240], 16, false),
+            ([65, 97], 32, false),
+            ([65, 98], 25, false),
+            ([65, 89], 7, false),
+            ([65, 65], 25, false),
+        ] {
+            let src = two_ranges("i8", forms, los, len);
+            let m = passes(&src, &["twin_ranges"]);
+            let t = text(&m, "f");
+            assert_eq!(count(&t, "brif"), if one { 1 } else { 2 }, "{src}\n{t}");
+            check_runs(&src, &m, &u8s);
+        }
+    }
+    for (ty, it, bits) in [("i16", forge_ir::Type::I16, 16), ("i32", forge_ir::Type::I32, 32), ("i64", forge_ir::Type::I64, 64)] {
+        let top = 1u64 << (bits - 1);
+        for (los, len) in [([97, 65], 25), ([5, 5 + top], 1000), ([0x4e0, 0x5e0], 0xff)] {
+            let src = two_ranges(ty, [0, 1], los, len);
+            let m = passes(&src, &["twin_ranges"]);
+            assert_eq!(count(&text(&m, "f"), "brif"), 1, "{src}");
+            let edges = los.into_iter().flat_map(|lo| [lo.wrapping_sub(1), lo, lo + len / 2, lo + len, lo + len + 1]);
+            let runs: Vec<(&str, Vec<Val>)> =
+                edges.chain([0, top - 1, top, u64::MAX]).map(|x| ("f", vec![Val::new(it, u128::from(x) & ((1 << bits) - 1)), Val::new(it, 9)])).collect();
+            check_runs(&src, &m, &runs);
+        }
+    }
+}
+
+/// The second test stays where something else needs it.
+#[test]
+fn ranges_with_more_than_a_test_between_them_stay_two() {
+    let src = two_ranges("i32", [0, 0], [97, 65], 25);
+    let runs: Vec<(&str, Vec<Val>)> = (40..140u128).map(|x| ("f", vec![Val::new(forge_ir::Type::I32, x), Val::new(forge_ir::Type::I32, 5)])).collect();
+    let second = "block1:\n  v20 =";
+    for (from, to) in [
+        // Another destination or another argument, another value.
+        ("v23, block2(v1), block3", "v23, block3, block2(v1)"),
+        ("v23, block2(v1), block3", "v23, block2(v0), block3"),
+        ("v21 = iadd v0, v20", "v21 = iadd v1, v20"),
+        // Work that only the second test's way does.
+        (second, "block1:\n  v31 = udiv v0, v1\n  v20 ="),
+        // Another way to the second test.
+        ("block0(v0: i32, v1: i32):\n", "block0(v0: i32, v1: i32):\n  v40 = iconst.i32 90\n  v41 = icmp ult v0, v40\n  brif v41, block1, block4\nblock4:\n"),
+    ] {
+        let edited = src.replacen(from, to, 1);
+        assert_ne!(src, edited);
+        let m = passes(&edited, &["twin_ranges"]);
+        assert_eq!(count(&text(&m, "f"), "brif"), count(&edited, "brif"), "{edited}");
+        check_runs(&edited, &m, &runs);
+    }
+    // A third range as far from the second as that is from the first: the
+    // second test is gone, it does not take the third along.
+    let third = "block4:\n  v50 = iconst.i32 4294967167\n  v51 = iadd v0, v50\n  v52 = iconst.i32 25\n  v53 = icmp ule v51, v52\n  brif v53, block2(v1), block3\nblock2(v2: i32):\n";
+    let three = src.replace("v23, block2(v1), block3", "v23, block2(v1), block4").replace("block2(v2: i32):\n", third);
+    let m = passes(&three, &["twin_ranges"]);
+    assert_eq!(count(&text(&m, "f"), "brif"), 2);
+    let runs: Vec<(&str, Vec<Val>)> = (0..260u128).map(|x| ("f", vec![Val::new(forge_ir::Type::I32, x), Val::new(forge_ir::Type::I32, 5)])).collect();
+    check_runs(&three, &m, &runs);
+    // A value of the second test that its other way reads still reaches it.
+    let read = src.replace("v6 = iadd v0, v1", "v6 = iadd v21, v1");
+    let m = passes(&read, &["twin_ranges"]);
+    assert_eq!(count(&text(&m, "f"), "brif"), 1);
+    check_runs(&read, &m, &runs);
 }

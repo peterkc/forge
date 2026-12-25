@@ -48,6 +48,114 @@ fn rosetta_target() -> bool {
     has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
 }
 
+/// A niche-producing unsafe constructor promises a nonzero result using a
+/// MIR assume; its following switch must not need another null check. The
+/// checked constructor still has a real zero case.
+#[test]
+fn niche_constructor_assume_elides_only_redundant_switch() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("niche-assume");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[inline(always)]
+unsafe fn nth(first: NonZeroU32, index: u32) -> NonZeroU32 {
+    unsafe { NonZeroU32::new_unchecked(first.get().wrapping_add((index & 4095) * 2)) }
+}
+
+#[inline(always)]
+unsafe fn lookup(first: Option<NonZeroU32>, slot: u32) -> Option<NonZeroU32> {
+    Some(unsafe { nth(first?, slot) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_unchecked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = (unsafe { lookup(Some(first), slot) }) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_checked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = NonZeroU32::new(first.get().wrapping_add((slot & 4095) * 2)) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+"#).unwrap();
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "niche_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let unchecked = ir.split("func @niche_unchecked(").nth(1).unwrap().split("\n}").next().unwrap();
+    let checked = ir.split("func @niche_checked(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(!unchecked.contains("switch ") && !unchecked.contains("brif "), "{unchecked}");
+    assert!(checked.contains("switch ") || checked.contains("brif "), "{checked}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `str::chars()` reads the continuation bytes with `unwrap_unchecked`: the
+/// only end test left is the one of the loop, and no address is selected.
+#[test]
+fn chars_loop_tests_the_end_of_the_text_once() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("chars-end-test");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn chars_forward(s: &str) -> u64 {
+    let mut t = 0u64;
+    for c in s.chars() { t += c as u64; }
+    t
+}
+
+#[unsafe(no_mangle)]
+pub fn chars_backward(s: &str) -> u64 {
+    let mut h = 7u64;
+    for c in s.chars().rev() { h = h.wrapping_mul(31).wrapping_add(c as u64); }
+    h
+}
+"#).unwrap();
+    for opt in ["2", "3", "s"] {
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "chars_")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", "-Cpanic=abort", "--emit=obj", "-o"])
+            .arg(dir.join("probe.o")).arg(format!("-Copt-level={opt}")).arg(&src).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        for name in ["chars_forward", "chars_backward"] {
+            let body = ir.rsplit(&format!("func @{name}(")).next().unwrap().split("\n}").next().unwrap();
+            assert!(!body.contains("select"), "O{opt} {name}\n{body}");
+            let end_tests = body.lines().filter_map(|l| l.trim().split_once(" = icmp eq ")).filter(|(v, _)| body.contains(&format!("brif {v},"))).count();
+            assert_eq!(end_tests, 1, "O{opt} {name}\n{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Check actual rustc target-cpu and function-feature propagation, not just
+/// the machine instruction encoder. The script also runs a scalar oracle when
+/// the host supports BMI1/BMI2/LZCNT.
+#[test]
+fn scalar_bmi_codegen_and_native_fallback() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    let out = Command::new("sh")
+        .arg(workspace_root().join("tests/run_scalar_bmi.sh"))
+        .env("PLUGIN", plugin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 /// C-variadic definitions and calls (`tests/interop/c_variadic.rs`) behave
 /// like LLVM's, against C, with a System V x86-64 `va_list` (natively, or
 /// under Rosetta 2) and with the pointer list of Apple arm64.
@@ -157,7 +265,7 @@ pub mod after {
 
 #[test]
 fn black_box_reloads_the_aggregate_even_when_unused() {
-    use forge_ir::{InstData, MemFlags};
+    use forge_ir::{InstData, MemFlags, MemOpKind};
 
     let Some(plugin) = plugin() else { return };
     let dir = scratch("black-box-aggregate");
@@ -173,6 +281,18 @@ pub fn used() -> u64 {
 #[unsafe(no_mangle)]
 pub fn unused(x: u8) {
     std::hint::black_box([x; 15]);
+}
+#[unsafe(no_mangle)]
+pub fn large() -> u8 {
+    std::hint::black_box([11u8; 65536])[1234]
+}
+#[unsafe(no_mangle)]
+pub fn large_equal(x: u8) -> bool {
+    std::hint::black_box([x; 65536])[1234] == x
+}
+#[unsafe(no_mangle)]
+pub fn large_unused(x: u8) {
+    std::hint::black_box([x; 65536]);
 }
 "#,
     )
@@ -211,6 +331,39 @@ pub fn unused(x: u8) {
         }
         assert_eq!(bytes, size, "{name}");
     }
+    for name in ["large", "large_equal", "large_unused"] {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let mut initialized = false;
+        let mut reloaded = false;
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::MemOp {
+                    kind: MemOpKind::Set,
+                    ..
+                } => initialized = true,
+                InstData::MemOp {
+                    kind: MemOpKind::Move,
+                    args: [_, src, _],
+                } => {
+                    reloaded = matches!(
+                        f.value_inst_data(src),
+                        Some(InstData::Load { flags, .. }) if flags.contains(MemFlags::VOLATILE)
+                    );
+                }
+                InstData::Return { args } if name != "large_unused" => {
+                    assert!(
+                        f.iconst_value(f.list(args)[0]).is_none(),
+                        "folded through black_box:\n{f}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            initialized && reloaded,
+            "{name}: lost the input or its opaque reload:\n{f}"
+        );
+    }
 }
 
 fn target_has_std(target: &str) -> bool {
@@ -221,6 +374,52 @@ fn target_has_std(target: &str) -> bool {
         .filter(|o| o.status.success())
         .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
         .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libstd-")))
+}
+
+/// Inspect rustc's final command without requiring Zig, LLD or an Apple SDK.
+#[test]
+fn macho_executable_linker_flags() {
+    let Some(plugin) = plugin() else { return };
+    let Some(target) = ["aarch64-apple-darwin", "x86_64-apple-darwin"].into_iter().find(|t| target_has_std(t)) else { return };
+    let dir = scratch("macho-linker");
+    let src = dir.join("main.rs");
+    std::fs::write(&src, "fn main() {}").unwrap();
+    let drivers = ["gcc-15", "clang-21", "aarch64-apple-darwin-clang", "x86_64-apple-darwin-gcc-15"];
+    let other = ["zigcc-aarch64-apple-darwin-aeba.sh", "zig-cc", "cargo-zigbuild", "ld64.lld", "rust-lld"];
+    for linker in ["cc"].into_iter().chain(drivers).chain(other) {
+        std::os::unix::fs::symlink("/usr/bin/true", dir.join(linker)).unwrap();
+    }
+    let flags = |linker: &str, extra: &[&str], export: &str, keep: &str| {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--target", target, "--print", "link-args"])
+            .arg(format!("-Clinker={}", dir.join(linker).display()))
+            .args(extra)
+            .env("SDKROOT", &dir)
+            .env("FORGE_EXPORT_RUST_SYMBOLS", export)
+            .env("FORGE_KEEP_LOCAL_LABELS", keep)
+            .arg(&src).arg("-o").arg(dir.join("app"))
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let args = String::from_utf8_lossy(&out.stdout);
+        assert!(args.contains("-dead_strip"), "{args}");
+        (args.contains("-unexported_symbol"), args.contains("-non_global_symbols_strip_list"))
+    };
+    let native = cfg!(target_os = "macos");
+    assert_eq!(flags("cc", &[], "0", "0"), (native, native));
+    assert_eq!(flags("cc", &[], "1", "0"), (false, native));
+    assert_eq!(flags("cc", &[], "0", "1"), (native, false));
+    assert_eq!(flags("cc", &[], "1", "1"), (false, false));
+    for driver in drivers {
+        assert_eq!(flags(driver, &[], "0", "0"), (native, native), "{driver}");
+    }
+    for linker in other {
+        assert_eq!(flags(linker, &[], "0", "0"), (false, false), "{linker}");
+    }
+    assert_eq!(flags("clang-21", &["-Clink-arg=-fuse-ld=/opt/ld64.lld"], "0", "0"), (false, false));
+    assert_eq!(flags("cc", &["-Clink-arg=-fuse-ld=lld"], "0", "0"), (false, false));
+    assert_eq!(flags("cc", &["-Clinker-flavor=ld64.lld"], "0", "0"), (false, false));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn find_llvm_objdump() -> Option<PathBuf> {
@@ -238,6 +437,67 @@ fn find_llvm_objdump() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// CSE shares the bumps' TLS operand. The unrolled loop's shared early exit
+/// must still name COUNTER directly, even with multiple incoming edges.
+#[test]
+fn x86_64_inline_tls_asm_survives_o3_loop_unrolling() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget};
+
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !has_target_core(target) {
+        eprintln!("skipped: {target} libcore unavailable");
+        return;
+    }
+    let dir = scratch("x86-inline-tls");
+    std::fs::write(dir.join("scan.rs"), r#"
+#![no_std]
+#![feature(thread_local)]
+#[thread_local]
+#[unsafe(no_mangle)]
+pub static mut COUNTER: u64 = 0;
+
+#[inline(always)]
+fn bump() {
+    unsafe { core::arch::asm!("inc qword ptr fs:[{}@tpoff]", sym COUNTER) }
+}
+
+#[unsafe(no_mangle)]
+pub fn scan(v: &[u8; 4], w: &[u8; 4]) {
+    for i in 0..4 {
+        if v[i] != 0 {
+            bump();
+            if w[i] != 0 {
+                bump();
+                return;
+            }
+        }
+    }
+}
+"#).unwrap();
+    let out = rustc()
+        .current_dir(&dir)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--target", target, "--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--crate-type=lib", "--emit=obj", "scan.rs"])
+        .output()
+        .unwrap();
+    let bytes = std::fs::read(dir.join("scan.o"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = bytes.unwrap();
+    let obj = object::File::parse(&*bytes).unwrap();
+    let text = obj.section_by_name(".text.scan").unwrap();
+    let mut bumps = 0;
+    for (_, r) in text.relocations() {
+        assert_eq!(r.flags(), RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 });
+        let RelocationTarget::Symbol(idx) = r.target() else { panic!("missing TLS symbol") };
+        assert_eq!(obj.symbol_by_index(idx).unwrap().name().unwrap(), "COUNTER");
+        assert_eq!(r.addend(), 0);
+        bumps += 1;
+    }
+    assert!(bumps >= 2, "expected both inline increments");
 }
 
 #[test]
@@ -897,6 +1157,121 @@ pub fn vec3_array(a: [f32; 3]) -> f32 {
         assert!(!asm.contains("v128"), "default wasm32 object must not contain v128:\n{asm}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exercise the backend directly without a target libcore.
+fn darwin_global_asm(name: &str) -> Option<(PathBuf, Command)> {
+    let plugin = plugin()?;
+    if !Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: clang unavailable");
+        return None;
+    }
+    let dir = scratch(name);
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+#![feature(no_core, rustc_attrs)]
+#![allow(internal_features)]
+#![no_core]
+#[rustc_builtin_macro]
+macro_rules! global_asm { () => {} }
+global_asm!("nop");
+"#).unwrap();
+    let mut cmd = rustc();
+    cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--target=aarch64-apple-darwin", "--crate-type=lib"])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src)
+        .env("MACOSX_DEPLOYMENT_TARGET", "13.0")
+        .env_remove("CC_aarch64-apple-darwin")
+        .env_remove("CFLAGS_aarch64-apple-darwin")
+        .env("TARGET_CC", "missing-cc")
+        .env("CC", "missing-cc");
+    Some((dir, cmd))
+}
+
+#[test]
+fn darwin_global_asm_uses_the_rust_targets_cc() {
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-global-asm-cc") else { return };
+    for (target_cc, cc) in [("clang", "missing-cc"), ("", "clang -v")] {
+        let out = cmd.env("CC_aarch64_apple_darwin", target_cc)
+            .env("CC", cc).env_remove("TARGET_CC").output().unwrap();
+        assert!(out.status.success(), "target CC={target_cc:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn darwin_wrapped_cc_assembles_and_combines_objects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-wrapped-cc") else { return };
+    let script = |path: &Path, body: &str| {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let compiler = dir.join("My Tools/clang");
+    std::fs::create_dir(compiler.parent().unwrap()).unwrap();
+    script(&compiler, r#"exec clang "$@""#);
+    let out = cmd.env("CC_aarch64_apple_darwin", &compiler).output().unwrap();
+    assert!(out.status.success(), "compiler path: {}", String::from_utf8_lossy(&out.stderr));
+
+    script(&dir.join("ccache"), "echo \"$@\" >> \"$CC_LOG\"\nexec \"$@\"");
+    let log = dir.join("cc.log");
+    cmd.env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+        .env("CC_LOG", &log)
+        .env("CC_aarch64_apple_darwin", format!("ccache \"{}\"", compiler.display()))
+        .env("CFLAGS_aarch64_apple_darwin", "--target=arm64-apple-macosx14.0.0")
+        .env("CFLAGS_arm64-apple-macosx13.0.0", "--target=invalid");
+    // Combining Mach-O objects also needs the Darwin linker.
+    if cfg!(target_os = "macos") {
+        cmd.arg("--emit=obj");
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "wrapped compiler: {}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("-target arm64-apple-macosx14.0.0 -c "), "{calls}");
+    if cfg!(target_os = "macos") {
+        assert!(calls.contains("-target arm64-apple-macosx14.0.0 -nostdlib -Wl,-r,"), "{calls}");
+        assert!(dir.join("lib.o").is_file());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unlike global_asm!, a naked function is assembled after the CGUs are linked.
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_merged_cgus_keep_the_rust_assembly_target() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("darwin-merged-asm");
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+pub mod first {
+    #[unsafe(naked)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn entry() { core::arch::naked_asm!("ret"); }
+}
+pub mod second {
+    #[unsafe(no_mangle)]
+    pub fn value() -> u32 { 42 }
+}
+"#).unwrap();
+    let arch = std::env::consts::ARCH;
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-O", "-Ccodegen-units=2"])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src)
+        .env_remove("FORGE_NO_CRATE_OPT")
+        .env("FORGE_TIME", "1")
+        .env_remove("__FORGE_TIME_LOG")
+        .env_remove(format!("CC_{arch}-apple-darwin"))
+        .env(format!("CC_{arch}_apple_darwin"), "clang")
+        .env("CC", "missing-cc")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("linked 2 CGUs"), "{stderr}");
 }
 
 /// Each CGU owns both its local entry point and the data that points to
@@ -3695,6 +4070,43 @@ pub unsafe extern "C" fn use_getexp(v: __m512) -> __m512 {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A change to the backend's CPU defaults can leave a green asm_target_features
+/// node with the previous session's fingerprint (#1650). Ordinary functions
+/// should never need that query, including generic instances from std.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn incremental_target_features_do_not_query_asm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("incr-features");
+    let src = dir.join("lib.rs");
+    for revision in [1, 2] {
+        std::fs::write(&src, format!(r#"
+static INIT: std::sync::Once = std::sync::Once::new();
+
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "dotprod"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub unsafe fn run() -> u32 {{
+    INIT.call_once(|| std::hint::black_box(()));
+    {revision}
+}}
+"#)).unwrap();
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=lib", "-Ccodegen-units=1", "-Zincremental-verify-ich", "-Zincremental-info"])
+            .arg(format!("-Cincremental={}", dir.join("incr").display()))
+            .arg("--out-dir")
+            .arg(&dir)
+            .arg(&src)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "revision {revision}: {stderr}");
+        assert!(stderr.contains("codegen_fn_attrs"), "missing incremental statistics: {stderr}");
+        assert!(!stderr.contains("asm_target_features"), "unexpected asm query: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Adding a new item in one module of an incremental build must not invalidate
 /// unrelated CGUs (#1459). Reading `collect_and_partition_mono_items` inside
 /// each CGU's `dep_graph.with_task` tied every CGU to the crate-wide partition
@@ -5983,4 +6395,136 @@ fn main() {
         String::from_utf8_lossy(&run.stderr)
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A `Handle` read only when the option is `Some`: `raw` may hold zero when
+/// every option is `None`. `licm` moves the read and its `nonnull` out of
+/// the loop, which `unroll` then removes, so nothing around the comparison
+/// shows that the zero test is still needed.
+#[test]
+fn a_guarded_nonzero_read_in_an_unrolled_loop_keeps_its_zero_test() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("guarded-nonzero-read");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::hint::black_box as bb;
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Handle(NonZeroU32);
+
+#[inline(never)]
+fn looped_read_array(opts: &[Option<Handle>; 4], raw: &u32) -> u32 {
+    let mut n = 0u32;
+    for &opt in opts {
+        if let Some(o) = opt {
+            let p = unsafe { *(raw as *const u32 as *const Handle) };
+            if o == p {
+                n = n.wrapping_mul(3).wrapping_add(1);
+                continue;
+            }
+        }
+        n = n.wrapping_mul(5).wrapping_add(2);
+    }
+    n
+}
+
+fn main() {
+    let h = |x| NonZeroU32::new(x).map(Handle);
+    println!("{}", looped_read_array(bb(&[None; 4]), bb(&0)));
+    println!("{}", looped_read_array(bb(&[None, h(4), None, h(9)]), bb(&4)));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).lines().collect::<Vec<_>>(), ["312", "187"], "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `opt == Some(p)` for a `NonZero` argument `p` is one comparison: `p` is
+/// nonzero for the whole call, so `opt == 0` already fails it.
+#[test]
+fn an_option_equality_with_a_nonzero_argument_is_one_comparison() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("option-equality");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Handle(NonZeroU32);
+
+#[unsafe(no_mangle)]
+pub fn option_equality(opt: Option<Handle>, p: Handle, f: fn(u32) -> u32) -> u32 {
+    if opt == Some(p) { f(1) } else { f(2) }
+}
+"#).unwrap();
+    for level in ["2", "3"] {
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "option_equality")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", &format!("-Copt-level={level}"), "--emit=obj", "-o"])
+            .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        let ir = ir.split("func @option_equality(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert_eq!((ir.matches("brif ").count(), ir.matches("icmp ").count()), (1, 1), "O{level}: {ir}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two functions with the same code share one body, but not what rustc
+/// promises about the arguments of one of them: a copy between two `&mut`
+/// may move both words at once, a copy between `&Cell`s that overlap may
+/// not.
+#[test]
+fn a_copy_between_cells_does_not_inherit_noalias_from_a_merge() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("merged-copy");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![forbid(unsafe_code)]
+use std::cell::Cell;
+use std::hint::black_box as bb;
+
+// (The merge keeps the body whose name comes first.)
+#[cold]
+fn copy_a_mut(dst: &mut [u64; 2], src: &mut [u64; 2]) {
+    dst[0] = src[0];
+    dst[1] = src[1];
+}
+
+#[cold]
+fn copy_b_ref(dst: &[Cell<u64>; 2], src: &[Cell<u64>; 2]) {
+    dst[0].set(src[0].get());
+    dst[1].set(src[1].get());
+}
+
+fn main() {
+    let (mut a, mut b) = ([0u64; 2], [5u64, 6]);
+    copy_a_mut(bb(&mut a), bb(&mut b));
+    let m = [Cell::new(1u64), Cell::new(2), Cell::new(3)];
+    copy_b_ref(bb(m[1..].try_into().unwrap()), bb(m[..2].try_into().unwrap()));
+    println!("{a:?} {:?}", m.map(Cell::into_inner));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3", "s"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "[5, 6] [1, 1, 1]", "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

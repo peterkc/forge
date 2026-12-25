@@ -239,6 +239,11 @@ impl<'a> Lower<'a> {
                 self.insert_lane(shape, lane, rd, rn, rm);
             }
             InstData::VUnary { op, shape, arg } => {
+                if op == UnaryOp::SToF && shape == VecShape::F64x2
+                    && self.try_signed_dword_to_double(inst, arg, rd)
+                {
+                    return Ok(());
+                }
                 if op == UnaryOp::UToF
                     && (shape == VecShape::F32x4 || (shape == VecShape::F32x8 && self.c.avx2))
                     && self.non_negative_i32_lanes(arg, 4)
@@ -255,6 +260,9 @@ impl<'a> Lower<'a> {
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
+                if op == BinaryOp::Isub && shape == VecShape::I64x2 && self.try_widen_dword_mask(inst, rd) {
+                    return Ok(());
+                }
                 if self.try_lower_qword_minmax(inst, op, shape, args, rd) {
                     return Ok(());
                 }
@@ -2393,6 +2401,72 @@ impl<'a> Lower<'a> {
         self.vbinary256(op, shape, rd, rn, rm)
     }
 
+    /// Recognize the vectorizer's exact low-dword sign-extension idiom.
+    /// A zero-extending shuffle feeds `(zext(x) ^ sign) - sign`.
+    fn dword_sign_extension(&self, sub: Inst) -> Option<(Inst, Inst, Value, [Value; 3])> {
+        let InstData::VBinary { op: BinaryOp::Isub, shape: VecShape::I64x2, args: [flipped, sign] } = *self.f.inst(sub)
+        else { return None };
+        if self.splat_const(sign, VecShape::I64x2) != Some(0x8000_0000) {
+            return None;
+        }
+        let xor = self.fusable(flipped, sub)?;
+        let InstData::VBinary { op: BinaryOp::Bxor, shape: VecShape::I64x2, args: [a, b] } = *self.f.inst(xor)
+        else { return None };
+        let (wide, mask) = if self.splat_const(b, VecShape::I64x2) == Some(0x8000_0000) {
+            (a, b)
+        } else if self.splat_const(a, VecShape::I64x2) == Some(0x8000_0000) {
+            (b, a)
+        } else {
+            return None;
+        };
+        let shuffle = self.fusable(wide, xor)?;
+        let InstData::Shuffle { args: [src, zero], idx } = *self.f.inst(shuffle) else { return None };
+        if Self::zext_shuffle_kind(idx, 0) != Some((4, 8)) || self.zero_vector(zero) != Some(Type::V128) {
+            return None;
+        }
+        Some((xor, shuffle, src, [sign, mask, zero]))
+    }
+
+    /// A dword comparison mask contains only zero or all-ones lanes. Duplicating
+    /// each low dword therefore sign-extends it to a qword without integer arithmetic.
+    fn try_widen_dword_mask(&mut self, inst: Inst, rd: Reg) -> bool {
+        let Some((xor, shuffle, src, constants)) = self.dword_sign_extension(inst) else { return false };
+        if !matches!(self.f.value_inst_data(self.f.resolve(src)), Some(InstData::VIcmp { shape: VecShape::I32x4, .. })) {
+            return false;
+        }
+        self.fuse(xor);
+        self.fuse(shuffle);
+        for c in constants { self.consume(c); }
+        let rn = self.reg(src);
+        self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm: 0x50 });
+        true
+    }
+
+    /// If sign extension's sole consumer converts to f64, SSE2 converts the
+    /// original signed dwords exactly, with no qword lanes or scalar spills.
+    fn try_signed_dword_to_double(&mut self, inst: Inst, arg: Value, rd: Reg) -> bool {
+        let Some(sub) = self.fusable(arg, inst) else { return false };
+        let Some((xor, shuffle, src, constants)) = self.dword_sign_extension(sub) else { return false };
+        self.fuse(sub);
+        self.fuse(xor);
+        self.fuse(shuffle);
+        for c in constants { self.consume(c); }
+        // The instruction reads exactly eight bytes. Only fold a load of
+        // that same width whose value can be moved to this instruction.
+        if let Some(insert) = self.fusable(src, inst)
+            && let InstData::InsertLane { shape: VecShape::I64x2, lane: 0, args: [base, val] } = *self.f.inst(insert)
+            && let Some(mem) = self.mem_operand(val, inst, Type::I64)
+        {
+            self.fuse(insert);
+            self.consume(base);
+            self.emit(MInst::VUnMem { op: sse::CVTDQ2PD, rd, mem });
+            return true;
+        }
+        let rn = self.reg(src);
+        self.emit(MInst::VUn { op: sse::CVTDQ2PD, rd, rn });
+        true
+    }
+
     pub(super) fn vunary(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
         if shape.bits() == 256 {
             let f32s = shape == VecShape::F32x8;
@@ -2944,6 +3018,69 @@ block0(p: ptr, seed: {ty}):
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn signed_dword_to_double_uses_packed_conversion() {
+        for shuffle in [
+            "[0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 16, 17, 18, 19]",
+            "[0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16]",
+            "[4, 5, 6, 7, 16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16]",
+        ] {
+            for sign in [0x8000_0000u64, 0x4000_0000] {
+                let insts = f128(&format!(
+                    "  z = vconst 0, 0\n  w = shuffle a, z, {shuffle}\n  k = vconst {sign}, {sign}\n  x = vbxor.i64x2 w, k\n  y = visub.i64x2 x, k\n  r = vstof.f64x2 y"
+                ));
+                let packed = insts.iter().filter(|i| matches!(i, MInst::VUn { op: sse::CVTDQ2PD, .. })).count();
+                assert_eq!(packed, usize::from(sign == 0x8000_0000 && shuffle.starts_with("[0,")), "{insts:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_dword_to_double_folds_only_a_load_that_can_move() {
+        let load = "  l = load.i64 p+8\n";
+        let volatile = "  l = load.i64 volatile p+8\n";
+        let insert = "  v = insertlane.i64x2 z, l, 0\n";
+        let write = "  store q, p+8\n";
+        let mut wrong = Vec::new();
+        for (name, source, after, folded) in [
+            ("memory", [load, insert, ""], "", true),
+            ("volatile", [volatile, insert, ""], "", false),
+            ("write before the insert", [load, write, insert], "", false),
+            ("write after the insert", [load, insert, write], "", false),
+            ("shared load", [load, insert, ""], "  store l, q+16\n", false),
+            ("shared insert", [load, insert, ""], "  store v, q+16\n", false),
+        ] {
+            for features in ["sse2", "avx"] {
+                let insts = lower(&format!(
+                    "func @f(i64, i64) export target_features \"{features}\" {{\nblock0(p: i64, q: i64):\n  z = vconst 0, 0\n{}  \
+                     w = shuffle v, z, [0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16]\n  k = vconst 0x80000000, 0x80000000\n  \
+                     x = vbxor.i64x2 w, k\n  y = visub.i64x2 x, k\n  r = vstof.f64x2 y\n  store r, q\n{after}  return\n}}\n",
+                    source.concat()
+                ));
+                let memory = n(&insts, |i| matches!(i, MInst::VUnMem { op: sse::CVTDQ2PD, mem: AMode::Base { disp: 8, .. }, .. }));
+                let register = n(&insts, |i| matches!(i, MInst::VUn { op: sse::CVTDQ2PD, .. }));
+                // A load that does not fold is still there, once.
+                let loads = n(&insts, |i| matches!(i, MInst::Load { .. }));
+                let want = if folded { (1, 0, 0) } else { (0, 1, 1) };
+                if (memory, register, loads) != want {
+                    wrong.push(format!("{features}, {name}: {memory} from memory, {register} from a register, {loads} loads"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn signed_dword_compare_mask_widening_duplicates_dwords() {
+        for source in ["a", "m"] {
+            let insts = f128(&format!(
+                "  m = vicmp.i32x4 eq a, b\n  z = vconst 0, 0\n  w = shuffle {source}, z, [0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16]\n  k = vconst 0x80000000, 0x80000000\n  x = vbxor.i64x2 w, k\n  r = visub.i64x2 x, k"
+            ));
+            let n = insts.iter().filter(|i| matches!(i, MInst::VUnImm { op: sse::PSHUFD, imm: 0x50, .. })).count();
+            assert_eq!(n, usize::from(source == "m"), "{insts:#?}");
         }
     }
 
@@ -3740,6 +3877,18 @@ block3:
                 assert!(matches!(mem, AMode::Index { .. } | AMode::Base { .. }), "{mem:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_catch_landing_keeps_the_duplicated_word_mask_at_the_shuffle() {
+        let m = forge_ir::parse::parse_module(NV12_ROW).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = LowerCtx::default();
+        c.set_features(crate::X86Features::of(&m.decls, f), true, false);
+        let mut lower = Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 };
+        lower.run_with_landings(&[f.layout[1]]).unwrap();
+        assert!(c.pshufb_mask.is_none());
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::VexAluPool256 { op: sse::PSHUFB, .. })));
     }
 
     #[test]

@@ -47,8 +47,14 @@ struct Cx<'a> {
     dom_bounds: &'a [(Value, u128)],
     /// Block containing the instruction currently being simplified.
     cur_block: Block,
-    /// Defining block of each instruction (`Block::INVALID` when absent).
+    /// The instructions of `cur_block` before the walk.
+    old: &'a [Inst],
+    /// Block of the instructions made by the walk and of those that were in
+    /// a block [`Self::same_block`] filled in (`Block::INVALID` or absent for
+    /// the others).
     inst_block: &'a mut Vec<Block>,
+    /// The last block filled in.
+    filled: &'a mut Block,
     /// Edges of the function (`None` for a single block, which has no loop).
     cfg: Option<&'a forge_ir::analysis::Cfg>,
     /// Terminator of `cur_block`, whose instructions are detached while it
@@ -79,10 +85,19 @@ impl Cx<'_> {
         }
         self.inst_block[idx] = self.cur_block;
     }
-    fn same_block(&self, v: Value) -> bool {
-        self.f
-            .value_inst(self.f.resolve(v))
-            .is_some_and(|i| self.inst_block.get(i.index()).copied() == Some(self.cur_block))
+    /// Few blocks have a sum that asks: a block is only filled in then.
+    fn same_block(&mut self, v: Value) -> bool {
+        let Some(i) = self.f.value_inst(self.f.resolve(v)) else { return false };
+        if *self.filled != self.cur_block {
+            *self.filled = self.cur_block;
+            if self.inst_block.len() < self.f.insts.len() {
+                self.inst_block.resize(self.f.insts.len(), Block::INVALID);
+            }
+            for &i in self.old {
+                self.inst_block[i.index()] = self.cur_block;
+            }
+        }
+        self.inst_block.get(i.index()).copied() == Some(self.cur_block)
     }
     /// Whether `v` is computed from a block parameter `p` to which some edge
     /// passes a value computed from the result of `inst`. `inst` is then a
@@ -165,16 +180,17 @@ impl Cx<'_> {
     }
     /// `(x, k, bits of k)` when `v` is a sum `x + k` with one constant operand
     /// that only the current instruction, in the same block, uses.
-    fn single_use_add_const(&self, v: Value) -> Option<(Value, Value, u128)> {
-        if !self.single_use(v) || !self.same_block(v) {
+    fn single_use_add_const(&mut self, v: Value) -> Option<(Value, Value, u128)> {
+        if !self.single_use(v) {
             return None;
         }
         let Some(InstData::Binary { op: BinaryOp::Iadd, args: [l, r] }) = self.def(v) else { return None };
-        match (self.ic(l), self.ic(r)) {
-            (None, Some(k)) => Some((l, r, k)),
-            (Some(k), None) => Some((r, l, k)),
-            _ => None,
-        }
+        let sum = match (self.ic(l), self.ic(r)) {
+            (None, Some(k)) => (l, r, k),
+            (Some(k), None) => (r, l, k),
+            _ => return None,
+        };
+        self.same_block(v).then_some(sum)
     }
 }
 
@@ -223,7 +239,101 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // First, so that the folds below see the value behind a redundant mask.
     let stripped = crate::boolmask::strip(f);
-    combine_inner(f, cx.decls, true) | stripped
+    let mut chains = false;
+    let changed = combine_inner(f, cx.decls, true, &mut chains) | stripped;
+    if !cx.decls.x86_64 || f.opt_size != OptSize::None {
+        return changed;
+    }
+    debug_assert!(chains || !f.layout_insts().any(|(_, i)| affine_chain(f, i).is_some()));
+    // The combiner conservatively accumulates counts as it rewrites. Recheck
+    // affine multiply chains against the resulting live layout, where dead
+    // operands no longer make single-use values look shared.
+    let affine = chains && fold_affine_multiply_chains(f);
+    changed | affine
+}
+
+fn is_imul(d: &InstData) -> bool {
+    matches!(d, InstData::Binary { op: BinaryOp::Imul, .. })
+}
+
+/// `((value * m) + d) * k` computed by `inst`, both multiplications costly.
+struct AffineChain {
+    ty: Type,
+    sum: Value,
+    product: Value,
+    value: Value,
+    m: u128,
+    d: u128,
+    k: u128,
+}
+
+fn affine_chain(f: &Function, inst: Inst) -> Option<AffineChain> {
+    // `(x, k)` when `data` is `x op k` or `k op x`.
+    let by_const = |data: Option<&InstData>, op: BinaryOp| match data {
+        Some(&InstData::Binary { op: o, args: [a, b] }) if o == op => match iconst_of(f, b) {
+            Some((_, k)) => Some((a, k)),
+            None => iconst_of(f, a).map(|(_, k)| (b, k)),
+        },
+        _ => None,
+    };
+    let (sum, k) = by_const(Some(f.inst(inst)), BinaryOp::Imul)?;
+    let ty = f.value_type(sum);
+    let costly = |k: u128| sext(ty, k).unsigned_abs() >= 16 && !k.is_power_of_two();
+    if !matches!(ty, Type::I32 | Type::I64) || !costly(k) {
+        return None;
+    }
+    let (product, d) = by_const(f.value_inst_data(sum), BinaryOp::Iadd)?;
+    let (value, m) = by_const(f.value_inst_data(product), BinaryOp::Imul)?;
+    costly(m).then_some(AffineChain { ty, sum, product, value, m, d, k })
+}
+
+fn fold_affine_multiply_chains(f: &mut Function) -> bool {
+    use BinaryOp::{Iadd, Imul};
+    let mut counts = None;
+    let mut plans = Vec::new();
+    for (block, inst) in f.layout_insts() {
+        let Some(AffineChain { ty, sum, product, value, m, d, k }) = affine_chain(f, inst) else { continue };
+        let uses = counts.get_or_insert_with(|| f.use_counts());
+        let single_here = |v: Value| {
+            let v = f.resolve(v);
+            uses[v.index()] == 1
+                && f.value_inst(v)
+                    .is_some_and(|i| f.block_insts(block).contains(&i))
+        };
+        if single_here(sum) && single_here(product) {
+            plans.push((
+                block,
+                inst,
+                ty,
+                value,
+                mask(ty, m.wrapping_mul(k)),
+                mask(ty, d.wrapping_mul(k)),
+            ));
+        }
+    }
+    // ((x * m) + d) * k = x * (m * k) + (d * k), modulo 2^w.
+    // Both original multiplies are costly, both intermediates die, and
+    // size-optimized functions keep their original constant materializations.
+    for &(block, inst, ty, value, scale, offset) in &plans {
+        let (scale_inst, scale_value) = make_const(f, ty, scale).expect("32/64-bit constant");
+        let (offset_inst, offset_value) = make_const(f, ty, offset).expect("32/64-bit constant");
+        let (mul_inst, mul_value) = make1(
+            f,
+            InstData::Binary {
+                op: Imul,
+                args: [value, scale_value],
+            },
+            ty,
+        );
+        let body = &mut f.blocks[block.index()].insts;
+        let at = body.iter().position(|&i| i == inst).expect("live multiply");
+        body.splice(at..at, [scale_inst, offset_inst, mul_inst]);
+        f.insts[inst.index()] = InstData::Binary {
+            op: Iadd,
+            args: [mul_value, offset_value],
+        };
+    }
+    !plans.is_empty()
 }
 
 /// Distributes a shared `(x + c) << k` whose sum is used only by constant
@@ -450,6 +560,8 @@ struct CombineScratch {
     memcmp_sign: Vec<Inst>,
     memcmp_calls: Vec<(Value, Inst, bool)>,
     known_umax: Vec<u128>,
+    /// The multiplications of the layout, and some that are not in it.
+    muls: Vec<Inst>,
 }
 
 thread_local! {
@@ -457,10 +569,11 @@ thread_local! {
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
-    combine_inner(f, decls, false)
+    combine_inner(f, decls, false, &mut false)
 }
 
-fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bool {
+/// `chains` is set when `f` is left with an [`affine_chain`].
+fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool, chains: &mut bool) -> bool {
     let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     // A call of `memcmp`, told by the callee's declaration rather than a
     // lookup by name: the function cache keys a body by what it names.
@@ -499,7 +612,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         sc.uses.clear();
         sc.uses.resize(f.values.len(), 0);
         sc.inst_block.clear();
-        sc.inst_block.resize(f.insts.len(), Block::INVALID);
+        sc.muls.clear();
         sc.memcmp_eq.clear();
         sc.memcmp_sign.clear();
         sc.memcmp_calls.clear();
@@ -523,7 +636,6 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                 *has_non_entry_int_param = f.block_params(b).iter().any(|&p| f.value_type(p).is_int());
             }
             for &i in f.block_insts(b) {
-                sc.inst_block[i.index()] = b;
                 match *f.inst(i) {
                     InstData::Iconst { .. }
                     | InstData::Fconst { .. }
@@ -556,6 +668,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     InstData::Binary { op, args: [a, b2] } => {
                         if check_pre && op == BinaryOp::Ishl {
                             has_shift.set(true);
+                        }
+                        if op == BinaryOp::Imul {
+                            sc.muls.push(i);
                         }
                         if matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
                             *has_rem = true;
@@ -726,8 +841,10 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     let mut alias_bloom = 0u64;
     let dom_bounds = if order.len() > 1 { DomUpperBounds::compute(f, order, ana.as_ref().unwrap()) } else { None };
     let mut cur_bounds: SmallVec<[(Value, u128); 8]> = SmallVec::new();
-    let CombineScratch { mut out, mut uses, mut inst_block, memcmp_eq, memcmp_sign, memcmp_calls, mut known_umax } = sc;
+    let CombineScratch { mut out, mut uses, mut inst_block, memcmp_eq, memcmp_sign, memcmp_calls, mut known_umax, mut muls } = sc;
     known_umax.clear();
+    let mut filled = Block::INVALID;
+    let made_from = f.insts.len();
     for &b in order {
         cur_bounds.clear();
         if let Some(db) = &dom_bounds {
@@ -805,7 +922,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         known_umax: &mut known_umax,
                         dom_bounds: &cur_bounds,
                         cur_block: b,
+                        old: &old,
                         inst_block: &mut inst_block,
+                        filled: &mut filled,
                         cfg: ana.as_deref().map(|a| &a.cfg),
                         cur_term,
                     };
@@ -849,6 +968,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         if d.is_terminator() {
                             crate::util::pipe_fast_mark_cfg_dirty();
                         }
+                        if is_imul(&d) {
+                            muls.push(inst);
+                        }
                         f.insts[inst.index()] = d;
                         count_new_uses(f, &mut uses, inst);
                         changed = true;
@@ -878,6 +1000,8 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
             f.blocks[b.index()].insts = old;
         }
     }
+    muls.extend((made_from..f.insts.len()).map(Inst::new).filter(|&i| is_imul(f.inst(i))));
+    *chains = muls.iter().any(|&i| affine_chain(f, i).is_some());
     if out.capacity() > 1 << 16 {
         // Drop oversized scratch capacity instead of retaining it in TLS.
         #[allow(clippy::new_instead_of_clear)]
@@ -891,9 +1015,10 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         && memcmp_sign.capacity() <= 1 << 16
         && memcmp_calls.capacity() <= 1 << 16
         && known_umax.capacity() <= 1 << 16
+        && muls.capacity() <= 1 << 16
     {
         let _ = COMBINE_SCRATCH.try_with(|s| {
-            *s.borrow_mut() = CombineScratch { out, uses, inst_block, memcmp_eq, memcmp_sign, memcmp_calls, known_umax };
+            *s.borrow_mut() = CombineScratch { out, uses, inst_block, memcmp_eq, memcmp_sign, memcmp_calls, known_umax, muls };
         });
     }
     changed
@@ -2357,6 +2482,16 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             Some(n) if n <= MAX_MEMOP_INLINE => {
                 if expand_memop(c, kind, dst, src, n as u64) { Act::Delete } else { Act::Keep }
             }
+            Some(_) if kind == MemOpKind::Move => {
+                // Inlining can expose distinct stack slots. Let memcpyopt
+                // build the source directly in the destination when it dies.
+                match (c.def(dst), c.def(src)) {
+                    (Some(InstData::StackAddr { slot: d, .. }), Some(InstData::StackAddr { slot: s, .. })) if d != s => {
+                        Act::Rewrite(InstData::MemOp { kind: MemOpKind::Copy, args: [dst, src, len] })
+                    }
+                    _ => Act::Keep,
+                }
+            }
             _ => Act::Keep,
         },
         InstData::Brif { cond, then_dest, else_dest } => {
@@ -3708,8 +3843,26 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                 }
                 _ => {}
             }
+            // A displacement is not merged into a wide constant (beyond a
+            // signed 32-bit displacement) on 64-bit targets: `(x + W) + 8`
+            // keeps `x + W`, the address of an object in a fixed-address
+            // arena that the accesses to its other fields share, and each
+            // access folds its field offset into its displacement
+            // (`fold_addr`). As `x + (W + 8)` every field needs its own
+            // 64-bit constant (`movabs` on x86-64, `movz`+`movk` on AArch64)
+            // and its own register, and CSE no longer sees the shared sum.
+            // A sum only this addition reads is merged: there is nothing to
+            // share, and its one access lowers the same either way.
+            let wide_ok = !c.f.ptr_32 && !c.single_use(a);
+            let keeps_wide = |k1: u128| {
+                wide_ok
+                    && ty == Type::I64
+                    && i32::try_from(sk).is_ok()
+                    && i32::try_from(sext(ty, k1)).is_err()
+            };
             if let Some(InstData::Binary { op: Iadd, args: [x, y] }) = da
                 && let Some(k1) = c.ic(y)
+                && !keeps_wide(k1)
                 && let Some(v) = c.konst(ty, k.wrapping_add(k1))
             {
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [x, v] });
@@ -3727,6 +3880,7 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                     (None, 0)
                 };
                 if let Some(base) = base
+                    && !keeps_wide(k1)
                     && let Some(v) = c.konst(ty, k.wrapping_add(k1))
                 {
                     return Act::Rewrite(InstData::Binary { op: Iadd, args: [base, v] });
@@ -5265,6 +5419,20 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     if a == b {
         return Act::Replace(a);
     }
+    // A scalar select tests the full condition for nonzero, not just its
+    // low bit. On the false edge the condition itself is zero, so selecting
+    // it is identical to selecting an integer zero constant. Unlike
+    // folding two distinct equal pointers, the nonzero edge keeps the
+    // exact original SSA value.
+    if ty.is_int() && c.ty(cond) == ty {
+        let cond = c.f.resolve(cond);
+        if cond == c.f.resolve(a) && c.ic(b) == Some(0) {
+            return Act::Replace(a);
+        }
+        if cond == c.f.resolve(b) && c.ic(a) == Some(0) {
+            return Act::Replace(a);
+        }
+    }
     let cmp = c.def(cond);
     let same = |p, q| p == q || iconst_of(c.f, p).is_some_and(|k| iconst_of(c.f, q) == Some(k));
     // `x != y ? x < y : false` is `x < y`: the arm taken when the operands
@@ -5272,9 +5440,11 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     // last step of `a.cmp(b) == Less` on a key of several fields).
     if let Some(InstData::Icmp { cc: ec @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) = cmp {
         let (on_eq, other) = if ec == IntCC::Eq { (a, b) } else { (b, a) };
-        // The equality arm gives the same value as the other arm when
-        // both compare operands are also the two selected values.
-        if (same(x, on_eq) && same(y, other)) || (same(y, on_eq) && same(x, other)) {
+        // Equal addresses can have different provenance. Only a null
+        // comparison or a type too narrow for a pointer removes that risk.
+        if ((same(x, on_eq) && same(y, other)) || (same(y, on_eq) && same(x, other)))
+            && (ty.bytes() < 4 || c.ic(on_eq) == Some(0) || c.ic(other) == Some(0))
+        {
             return Act::Replace(other);
         }
         if let (Some(k), Some(InstData::Icmp { cc, args: [p, q] })) = (c.ic(on_eq), c.def(other)) {
@@ -5743,13 +5913,22 @@ fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) 
     }
 }
 
+fn is_zero_vector(c: &Cx, v: Value) -> bool {
+    match c.def(v) {
+        Some(InstData::Vconst { bits }) => bits == [0, 0],
+        Some(InstData::VConcat { args: [lo, hi] }) => c.vc(lo) == Some(0) && c.vc(hi) == Some(0),
+        Some(InstData::Splat { arg, .. }) => const_of(c.f, arg).is_some_and(|(_, x)| x == 0),
+        _ => false,
+    }
+}
+
 /// `vselect(m, a, b)` with an inverted or compare mask:
 /// * `vselect(!m, a, b)` is `vselect(m, b, a)`;
 /// * `vselect(a cc b, a, b)`, the compare's operands in either order, is
 ///   the lane-wise integer min or max of `a` and `b` (`pminsd`, NEON
 ///   `smin`, ...) for 8- to 32-bit lanes, which every SIMD target has
 ///   (64-bit lanes stay a compare and a select: SSE4.2 and NEON have no
-///   64-bit min/max); `eq` selects `b` and `ne` selects `a`.
+///   64-bit min/max). Equality folds follow the scalar provenance rule.
 fn vselect_of_compare(c: &mut Cx, m: Value, a: Value, b: Value) -> Option<Act> {
     let r = |v: Value| c.f.resolve(v);
     let (m, a, b) = (r(m), r(a), r(b));
@@ -5766,8 +5945,12 @@ fn vselect_of_compare(c: &mut Cx, m: Value, a: Value, b: Value) -> Option<Act> {
                 return None;
             };
             let op = match cc {
-                IntCC::Eq => return Some(Act::Replace(b)),
-                IntCC::Ne => return Some(Act::Replace(a)),
+                IntCC::Eq | IntCC::Ne => {
+                    if shape.lane_bits() >= 32 && !is_zero_vector(c, a) && !is_zero_vector(c, b) {
+                        return None;
+                    }
+                    return Some(Act::Replace(if cc == IntCC::Eq { b } else { a }));
+                }
                 _ if shape.lane_bits() > 32 => return None,
                 IntCC::Sgt | IntCC::Sge => BinaryOp::Smax,
                 IntCC::Slt | IntCC::Sle => BinaryOp::Smin,
@@ -6171,21 +6354,13 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 let bits = (0..shape.lanes()).fold(0u128, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i);
                 return c.konst(Type::I32, bits).map_or(Act::Keep, Act::Replace);
             }
-            let is_zero = |v: Value| -> bool {
-                match c.def(v) {
-                    Some(InstData::Vconst { bits }) => bits == [0, 0],
-                    Some(InstData::VConcat { args: [lo, hi] }) => c.vc(lo) == Some(0) && c.vc(hi) == Some(0),
-                    Some(InstData::Splat { arg: s, .. }) => const_of(c.f, s).is_some_and(|(_, x)| x == 0),
-                    _ => false,
-                }
-            };
             // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8` / `_mm256_movemask_epi8`).
             if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
                 && s2.bits() == shape.bits()
                 && s2.lane_bits() == shape.lane_bits()
                 && let Some(x) = match cc {
-                    IntCC::Slt if is_zero(b) => Some(a),
-                    IntCC::Sgt if is_zero(a) => Some(b),
+                    IntCC::Slt if is_zero_vector(c, b) => Some(a),
+                    IntCC::Sgt if is_zero_vector(c, a) => Some(b),
                     _ => None,
                 }
             {
@@ -6221,6 +6396,102 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn combines_affine_multiply_chains_with_modular_constants() {
+        for (ty, m, d, k) in [
+            ("i64", -1065810590584100411i64, 255, -1065810590584100411i64),
+            ("i64", i64::MIN + 17, i64::MAX, -31),
+            ("i32", 1664525, 1013904223, -1103515245),
+            ("i32", -2147483647, -2147483648, 31),
+        ] {
+            let src = format!(
+                "func @f({ty}) -> {ty} export {{\nblock0(x: {ty}):\n m = iconst.{ty} {m}\n a = imul x, m\n d = iconst.{ty} {d}\n b = iadd a, d\n k = iconst.{ty} {k}\n r = imul b, k\n return r\n}}"
+            );
+            let mut before = parse_module(&src).unwrap();
+            before.decls.x86_64 = true;
+            verify_module(&before).unwrap();
+            let id = before.decls.func_by_name("f").unwrap();
+            let mut after = before.clone();
+            let cx = PassCtx {
+                decls: &after.decls,
+                level: crate::OptLevel::O3,
+                attrs: None,
+            };
+            let f = after.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+            assert_eq!(f.to_string().matches("imul").count(), 1, "{f}");
+            verify_module(&after).unwrap();
+            let mut seed = 0x9e3779b97f4a7c15u64;
+            for x in [0, 1, u64::MAX, 1 << 63, u32::MAX as u64]
+                .into_iter()
+                .chain((0..256).map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                }))
+            {
+                let arg = if ty == "i64" {
+                    Val::u64(x)
+                } else {
+                    Val::i32(x as i32)
+                };
+                assert_eq!(
+                    run_outcome(&before, id, &[arg], 100).result.unwrap(),
+                    run_outcome(&after, id, &[arg], 100).result.unwrap(),
+                    "{src} x={x}"
+                );
+            }
+        }
+        // Canonicalizing the outer multiply adds a conservative use count.
+        // The live-layout check must still fold the shared-constant chain.
+        let shared = "func @f(i64) -> i64 export {
+block0(x: i64):
+ k = iconst.i64 -1065810590584100411
+ a = imul x, k
+ d = iconst.i64 255
+ b = iadd a, d
+ r = imul k, b
+ return r
+}";
+        let mut module = parse_module(shared).unwrap();
+        module.decls.x86_64 = true;
+        let id = module.decls.func_by_name("f").unwrap();
+        let cx = PassCtx {
+            decls: &module.decls,
+            level: crate::OptLevel::O3,
+            attrs: None,
+        };
+        let f = module.bodies[id.index()].as_mut().unwrap();
+        crate::run_passes(&["instcombine", "dce"], f, &cx);
+        assert_eq!(f.to_string().matches("imul").count(), 1, "{f}");
+        verify_module(&module).unwrap();
+
+        // Do not fold when the inner multiply is genuinely shared.
+        let src = "func @f(i64) -> i64 export {
+block0(x: i64):
+ m = iconst.i64 97
+ a = imul x, m
+ d = iconst.i64 13
+ b = iadd a, d
+ k = iconst.i64 101
+ r = imul b, k
+ z = bxor a, r
+ return z
+}";
+        let mut m = parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx {
+            decls: &m.decls,
+            level: crate::OptLevel::O3,
+            attrs: None,
+        };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        crate::run_passes(&["instcombine", "dce"], f, &cx);
+        assert_eq!(f.to_string().matches("imul").count(), 2, "{f}");
     }
 
     #[test]
@@ -6577,8 +6848,6 @@ block0(x: i32):
             ("sle", "x, k2", "smin"),
             ("sge", "x, k2", "smax"),
             ("slt", "k2, x", "smax"),
-            ("eq", "k2, x", "return v0"),
-            ("ne", "x, k2", "return v0"),
         ] {
             let src = format!(
                 "func @f(i64) -> i64 export {{\nblock0(x: i64):\n  k = iconst.i64 47\n  k2 = iconst.i64 47\n  \
@@ -6591,6 +6860,86 @@ block0(x: i32):
             assert!(ir.contains(expected), "{src}\n{ir}");
             assert!(!ir.contains("select"), "{src}\n{ir}");
         }
+    }
+
+    #[test]
+    fn scalar_select_of_condition_and_zero_is_identity_or_zero() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128] {
+            for arms in ["x, z", "z, x"] {
+                let src = format!("func @f({ty}) -> {ty} export {{
+block0(x: {ty}):
+  z = iconst.{ty} 0
+  r = select x, {arms}
+  return r
+}}");
+                let vals = [0, 1, 2, 1u128 << (ty.bits() - 1), if ty == Type::I128 { u128::MAX } else { u128::from(ty.mask()) }];
+                let ir = check(&src, vals.map(|x| [Val::new(ty, x)]));
+                assert!(!ir.contains("select"), "{src}\n{ir}");
+            }
+            let src = format!("func @f({ty}, {ty}) -> {ty} export {{
+block0(x: {ty}, y: {ty}):
+  z = iconst.{ty} 0
+  r = select x, y, z
+  return r
+}}");
+            let ir = check(&src, [[Val::new(ty, 0), Val::new(ty, 47)], [Val::new(ty, 1), Val::new(ty, 47)]]);
+            assert!(ir.contains("select"), "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn equality_select_preserves_pointer_provenance() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            let val = |n| Val::new(ty, n);
+            for cc in ["eq", "ne"] {
+                for arms in ["x, y", "y, x"] {
+                    let src = format!("func @f({ty}, {ty}) -> {ty} export {{
+block0(x: {ty}, y: {ty}):
+  c = icmp {cc} x, y
+  r = select c, {arms}
+  return r
+}}");
+                    let ir = check(&src, [[val(47), val(47)], [val(1), val(47)]]);
+                    assert_eq!(ir.contains("select"), ty.bytes() >= 4, "{src}\n{ir}");
+                    for k in [0, 47] {
+                        let src = format!("func @f({ty}) -> {ty} export {{
+block0(x: {ty}):
+  k = iconst.{ty} {k}
+  y = iconst.{ty} {k}
+  c = icmp {cc} x, k
+  r = select c, {arms}
+  return r
+}}");
+                        let ir = check(&src, [[val(0)], [val(1)], [val(47)]]);
+                        assert_eq!(ir.contains("select"), ty.bytes() >= 4 && k != 0, "{src}\n{ir}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equality_select_keeps_a_possible_alias_of_a_fresh_allocation_at_o3() {
+        let mut m = parse_module("
+decl @__rust_alloc(i64, i64) -> i64 import
+func @f(i64) -> i64 export {
+block0(old: i64):
+  size = iconst.i64 8
+  fresh = call @__rust_alloc(size, size)
+  same = icmp eq fresh, old
+  p = select same, fresh, old
+  one = iconst.i64 1
+  two = iconst.i64 2
+  store one, fresh
+  store two, p
+  r = load.i64 fresh
+  return r
+}").unwrap();
+        verify_module(&m).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        assert!(f.to_string().contains("load.i64"), "{f}");
     }
 
     #[test]
@@ -7422,7 +7771,7 @@ block0(v: v128):
                             cc.name()
                         );
                         let ir = check(&src, lane_pairs(bits));
-                        let folds = matches!(cc, IntCC::Eq | IntCC::Ne) || bits <= 32;
+                        let folds = if matches!(cc, IntCC::Eq | IntCC::Ne) { bits < 32 } else { bits <= 32 };
                         assert_eq!(!ir.contains("vselect"), folds, "{src}\n{ir}");
                         if folds && !matches!(cc, IntCC::Eq | IntCC::Ne) {
                             let op = if (x, y) == (p, q) { *cc } else { cc.swap() };
@@ -7435,6 +7784,25 @@ block0(v: v128):
                             assert!(ir.contains(&format!("{want}.{shape}")) && !ir.contains("vicmp"), "{src}\n{ir}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equality_vselect_folds_only_zero_constants_in_pointer_lanes() {
+        for shape in ["i32x4", "i64x2"] {
+            for cc in ["eq", "ne"] {
+                for k in [0, 47] {
+                    let src = format!("func @f(v128) -> v128 export {{
+block0(x: v128):
+  y = vconst {k}, 0
+  m = vicmp.{shape} {cc} x, y
+  r = vselect m, y, x
+  return r
+}}");
+                    let ir = check(&src, [0, 47, u128::MAX].map(|x| [Val::new(Type::V128, x)]));
+                    assert_eq!(ir.contains("vselect"), k != 0, "{src}\n{ir}");
                 }
             }
         }
@@ -9667,6 +10035,105 @@ block0(sym: i64, len: i64, idx: i64):
         }
     }
 
+    /// `((x * m) + d) * k` is folded wherever the walk leaves one: as it was
+    /// written, or once it has rewritten or made one of its instructions.
+    #[test]
+    fn affine_multiply_chains_are_seen_however_they_appear() {
+        for (body, folds) in [
+            ("a = imul x, m\n  b = iadd a, d\n  c = imul b, k", true),
+            ("a = imul m, x\n  b = iadd d, a\n  c = imul k, b", true),
+            // `(x * 3) * 7` becomes `x * 21`, a new constant.
+            ("three = iconst.i64 3\n  seven = iconst.i64 7\n  a0 = imul x, three\n  a = imul a0, seven\n  b = iadd a, d\n  c = imul b, k", true),
+            ("a = imul x, m\n  b = isub a, d\n  c = imul b, k", true),
+            // The sum comes first through a value folded in the walk.
+            ("zero = iconst.i64 0\n  a0 = imul x, m\n  a = iadd a0, zero\n  b = iadd a, d\n  c0 = imul b, k\n  c = bor c0, zero", true),
+            // The walk makes the second multiplication, for the quotient.
+            ("low = iconst.i64 255\n  x0 = band x, low\n  a = imul x0, m\n  b = iadd a, d\n  by = iconst.i64 1000\n  c = udiv b, by", true),
+            ("a = imul x, m\n  b = iadd a, y\n  c = imul b, k", false),
+            ("ten = iconst.i64 10\n  a = imul x, ten\n  b = iadd a, d\n  c = imul b, k", false),
+        ] {
+            let src = format!(
+                "func @f(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  m = iconst.i64 1000003
+  d = iconst.i64 77
+  k = iconst.i64 16777619
+  {body}
+  return c
+}}
+"
+            );
+            let before = parse_module(&src).unwrap();
+            verify_module(&before).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_pass("instcombine", f, &cx);
+            crate::run_pass("dce", f, &cx);
+            let muls = f.layout_insts().filter(|&(_, i)| is_imul(f.inst(i))).count();
+            assert_eq!(muls, if folds { 1 } else { 2 }, "{src}\n{f}");
+            verify_module(&m).unwrap();
+            for x in [0u64, 1, 12345, u64::MAX, 1 << 63] {
+                let args = [Val::u64(x), Val::u64(x ^ 0x55)];
+                forge_interp::check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    /// The blocks of sums are only looked up when one asks: each block of a
+    /// function gets its own answer, in whatever order they ask.
+    #[test]
+    fn add_const_reassoc_tells_the_blocks_of_one_function_apart() {
+        let src = "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  k = iconst.i64 40
+  far1 = iadd x, k
+  far2 = iadd x, k
+  near0 = iadd y, k
+  r0 = iadd near0, x
+  c = icmp ult r0, y
+  brif c, block1, block2
+block1:
+  near1 = iadd r0, k
+  s1 = imul near1, y
+  t1 = iadd far1, s1
+  near1b = iadd y, k
+  r1 = iadd near1b, t1
+  return r1
+block2:
+  t2 = iadd far2, y
+  return t2
+}
+";
+        let before = parse_module(src).unwrap();
+        verify_module(&before).unwrap();
+        let mut m = before.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(crate::run_pass("instcombine", f, &cx));
+        let adds_const = |v: Value| {
+            matches!(f.value_inst_data(v), Some(&InstData::Binary { op: BinaryOp::Iadd, args: [_, k] }) if f.iconst_value(f.resolve(k)).is_some())
+        };
+        let returned = |b: usize| match *f.inst(f.terminator(f.layout[b]).unwrap()) {
+            InstData::Return { args } => f.list(args)[0],
+            _ => unreachable!(),
+        };
+        // `(y + 40) + ..` of block1 is a sum of its own block; `far2` is not.
+        assert!(adds_const(returned(1)), "{f}");
+        assert!(!adds_const(returned(2)), "{f}");
+        let InstData::Brif { cond, .. } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { unreachable!() };
+        let Some(&InstData::Icmp { args: [r0, _], .. }) = f.value_inst_data(cond) else { unreachable!("{f}") };
+        assert!(adds_const(r0), "{f}");
+        verify_module(&m).unwrap();
+        for (x, y) in [(0u64, 0u64), (7, 1000), (u64::MAX - 20, 9), (1 << 63, u64::MAX)] {
+            let args = [Val::u64(x), Val::u64(y)];
+            forge_interp::check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
     #[test]
     fn add_const_reassoc_skips_multi_use_and_cross_block() {
         let src = r#"
@@ -10438,6 +10905,108 @@ block0(x: i32, y: i32):
             }
         }
         verify_module(&m).unwrap();
+    }
+
+    /// A field offset stays out of a wide constant on 64-bit targets:
+    /// `(o + W) + 8`, with `W` beyond a signed 32-bit displacement (a
+    /// fixed-address arena base), keeps `o + W` (the object's address) and
+    /// the 8 moves into the displacement of the access through it. As
+    /// `o + (W + 8)` the field would need its own 64-bit constant and the
+    /// object's address would no longer be shared with its other fields.
+    #[test]
+    fn add_const_keeps_wide_base_apart_from_field_offsets() {
+        let src = r#"
+func @plain(i32) -> i64 export {
+block0(h: i32):
+  w = iconst.i64 70373039144960
+  x = uext.i64 h
+  s = iconst.i64 3
+  o = ishl x, s
+  p = iadd o, w
+  e = iconst.i64 8
+  q = iadd p, e
+  a = load.i64 notrap p
+  b = load.i64 notrap q
+  r = iadd a, b
+  return r
+}
+func @nonnull(i32) -> i64 export {
+block0(h: i32):
+  w = iconst.i64 70373039144960
+  x = uext.i64 h
+  s = iconst.i64 3
+  o = ishl x, s
+  p = iadd o, w
+  n = nonnull.i64 p
+  e = iconst.i64 24
+  q = iadd n, e
+  a = load.i64 notrap n
+  b = load.i32 notrap q
+  c = uext.i64 b
+  r = iadd a, c
+  return r
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for (name, off) in [("plain", 8), ("nonnull", 24)] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert_eq!(ir.matches("iconst.i64 70373039144960").count(), 1, "{name}: one wide constant:\n{ir}");
+            assert!(!ir.contains(&format!("iconst.i64 {}", 70373039144960_i64 + off)), "{name}: no W + {off}:\n{ir}");
+            assert!(ir.contains(&format!("+{off}\n")), "{name}: {off} in the access's displacement:\n{ir}");
+        }
+        verify_module(&m).unwrap();
+    }
+
+    /// Where `(x + k1) + k` still becomes `x + (k1 + k)`: `k1` fits a
+    /// signed 32-bit displacement, `k` does not, nothing else reads `x + k1`
+    /// (a recurrence `x' = (x + W) + 8` keeps one addition per trip), or
+    /// pointers are 32 bits. Kept apart or merged, the sum wraps to the same
+    /// value.
+    #[test]
+    fn add_const_wide_base_boundaries() {
+        use forge_interp::check_refines;
+
+        for (head, k1, k, shared, kept) in [
+            ("", 0x8000_0000_i64, 8_i64, true, true),
+            ("", -0x8000_0001, -8, true, true),
+            ("", i64::MAX - 3, 8, true, true),
+            ("", i64::MIN, -1, true, true),
+            ("", 0x8000_0000, i64::from(i32::MIN), true, true),
+            ("", 0x8000_0000, 8, false, false),
+            ("", 0x7fff_ffff, 8, true, false),
+            ("", i64::from(i32::MIN), -1, true, false),
+            ("", 0x8000_0000, 0x8000_0000, true, false),
+            ("ptr32\n", 0x8000_0000, 8, true, false),
+        ] {
+            let ret = if shared { "r = bxor q, p\n  return r" } else { "return q" };
+            let src = format!(
+                "{head}func @f(i64) -> i64 export {{\nblock0(o: i64):\n  w = iconst.i64 {k1}\n  p = iadd o, w\n  e = iconst.i64 {k}\n  q = iadd p, e\n  {ret}\n}}\n"
+            );
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+            assert!(!crate::run_pass("instcombine", f, &cx), "{src}: must reach fixpoint:\n{f}");
+            let has = |v: i64| f.layout_insts().any(|(_, i)| f.inst_results(i).any(|r| f.iconst_value(r) == Some(v)));
+            let adds = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })).count();
+            if kept {
+                assert!(adds == 2 && has(k1) && has(k) && !has(k1.wrapping_add(k)), "{src}: o + k1 kept:\n{f}");
+            } else {
+                assert!(has(k1.wrapping_add(k)), "{src}: merged:\n{f}");
+            }
+            for o in [0u64, 8, 0x7fff_ffff, u64::MAX, i64::MIN as u64, (k1 as u64).wrapping_neg()] {
+                let args = [Val::u64(o)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+            verify_module(&m).unwrap();
+        }
     }
 
     /// `isub` still cancels `p` around a large constant that stays inner:

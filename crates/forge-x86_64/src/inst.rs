@@ -166,6 +166,15 @@ impl AluOp {
     }
 }
 
+/// Opcode extension for the immediate memory bit update (0F BA /n).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum BitMemOp {
+    Set = 5,
+    Reset = 6,
+    Complement = 7,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum UnOp {
     Neg,
@@ -195,11 +204,21 @@ pub enum BitOp {
     /// Index of the highest set bit of a nonzero input.
     Bsr,
     Popcnt,
+    Lzcnt,
+    Tzcnt,
+    Blsi,
+    Blsr,
 }
 
 /// BMI1 / BMI2 three-operand VEX GPR instructions.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum BmiOp {
+    /// Non-destructive shifts; the count is in rm and flags are preserved.
+    Shlx,
+    Shrx,
+    Sarx,
+    /// rd = !rn & rm.
+    Andn,
     /// `bextr rd, rn, rm` (`RMV`: `rn` = src, `rm` = control; modifies flags).
     Bextr,
     /// `bzhi rd, rn, rm` (`RMV`: `rn` = src, `rm` = index; modifies flags).
@@ -684,6 +703,9 @@ pub enum MInst {
     AluMem { op: AluOp, sz: Sz, rd: Reg, rn: Reg, mem: AMode },
     /// [mem] = [mem] op imm, optionally with a LOCK prefix.
     AluMemImm { sz: Sz, op: AluOp, mem: AMode, imm: i32, locked: bool },
+    /// Full qword single-bit update: BTR/BTS/BTC with an immediate bit
+    /// index. Does not expose the carry flag to subsequent instructions.
+    BitMemImm { op: BitMemOp, mem: AMode, bit: u8 },
     /// [mem] = [mem] op rs
     AluMemReg { sz: Sz, op: AluOp, mem: AMode, rs: Reg },
     /// rd = [mem] * imm (`sz` L or Q)
@@ -704,6 +726,8 @@ pub enum MInst {
     /// CF = bit rm (modulo the width) of rn. Only a carry condition may
     /// consume this test.
     Bt { sz: Sz, rn: Reg, rm: Reg },
+    /// rd = rn | (1 << (rm modulo width)); sets CF, other flags undefined.
+    Bts { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
     Un { op: UnOp, sz: Sz, rd: Reg, rn: Reg },
     /// rd = rn shifted by `cl` (rcx is an implicit use).
     Shift { op: ShOp, sz: Sz, rd: Reg, rn: Reg },
@@ -1039,7 +1063,7 @@ impl MInst {
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Bts { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -1190,7 +1214,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
-            MInst::AluMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::AluMemImm { mem, .. } | MInst::BitMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::AluMemReg { rs, mem, .. } => {
                 v(rs, Use);
                 amode(mem, &mut v);
@@ -1344,6 +1368,7 @@ impl MInst {
         matches!(
             self,
             MInst::Alu { .. }
+                | MInst::Bts { .. }
                 | MInst::AluImm { .. }
                 | MInst::AluMem { .. }
                 | MInst::Crc32 { .. }
@@ -1483,7 +1508,7 @@ impl MInst {
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
-                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext, .. }
+                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext | BmiOp::Shlx | BmiOp::Shrx | BmiOp::Sarx, .. }
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
         )
